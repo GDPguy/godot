@@ -1,0 +1,159 @@
+name: GDP builds
+
+# Double-precision editors and export templates (Linux and Windows).
+# Branch pushes upload workflow artifacts; a tag like 4.7.2-gdp.1 also publishes a GitHub release.
+"on":
+  push:
+    branches: ["gdp/**"]
+    tags: ["*-gdp.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Shown in the version string, e.g. 4.7.2.stable.gdp.
+  BUILD_NAME: gdp
+  # production=yes: no dev checks, static libstdc++, LTO (overridden per job below).
+  SCONS_FLAGS: production=yes precision=double
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 keeps the binaries at glibc <= 2.35.
+          - name: Linux editor
+            os: ubuntu-22.04
+            platform: linuxbsd
+            target: editor
+            # The editor is a development tool; LTO only slows its build.
+            flags: lto=none
+            cache-name: gdp-linux-editor
+          - name: Linux template (debug)
+            os: ubuntu-22.04
+            platform: linuxbsd
+            target: template_debug
+            flags: ""
+            cache-name: gdp-linux-template-debug
+          - name: Linux template (release)
+            os: ubuntu-22.04
+            platform: linuxbsd
+            target: template_release
+            flags: ""
+            cache-name: gdp-linux-template-release
+          - name: Windows editor
+            os: windows-2022
+            platform: windows
+            target: editor
+            flags: lto=none
+            cache-name: gdp-windows-editor
+          - name: Windows template (debug)
+            os: windows-2022
+            platform: windows
+            target: template_debug
+            flags: ""
+            cache-name: gdp-windows-template-debug
+          - name: Windows template (release)
+            os: windows-2022
+            platform: windows
+            target: template_release
+            flags: ""
+            cache-name: gdp-windows-template-release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-bin
+
+      - name: Restore build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: ${{ matrix.cache-name }}
+        continue-on-error: true
+
+      - name: Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Optional SDKs
+        id: sdks
+        shell: sh
+        run: |
+          flags=""
+          if python ./misc/scripts/install_accesskit.py; then flags="$flags accesskit=yes"; else flags="$flags accesskit=no"; fi
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            if python ./misc/scripts/install_d3d12_sdk_windows.py; then flags="$flags d3d12=yes"; else flags="$flags d3d12=no"; fi
+            if python ./misc/scripts/install_angle.py; then flags="$flags angle=yes"; else flags="$flags angle=no"; fi
+            python ./misc/scripts/install_winrt.py || true
+          fi
+          echo "flags=$flags" >> "$GITHUB_OUTPUT"
+
+      - name: Compile
+        shell: sh
+        run: |
+          if [ "${{ matrix.target }}" != "editor" ]; then rm -rf editor; fi
+          scons platform=${{ matrix.platform }} target=${{ matrix.target }} $SCONS_FLAGS ${{ matrix.flags }} \
+            ${{ steps.sdks.outputs.flags }} "cache_path=${{ github.workspace }}/.scons_cache/" redirect_build_objects=no
+          ls -l bin/
+
+      - name: Save build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: ${{ matrix.cache-name }}
+        continue-on-error: true
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.cache-name }}
+          path: |
+            bin/godot.*
+            !bin/*.pdb
+            !bin/*.lib
+            !bin/*.exp
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Extension API and checksums
+        run: |
+          cd artifacts
+          chmod +x godot.linuxbsd.editor.double.x86_64
+          ./godot.linuxbsd.editor.double.x86_64 --headless --dump-extension-api
+          ./godot.linuxbsd.editor.double.x86_64 --headless --version > version.txt
+          sha256sum godot.* extension_api.json version.txt > SHA256SUMS
+          cat version.txt SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "Godot $(cat artifacts/version.txt), precision=double. Patch stack: see FORK.md at $TAG." \
+            artifacts/*

@@ -27,3 +27,4 @@ and publishes them with `extension_api.json` and `SHA256SUMS`. GDExtensions must
 | Commit | Why |
 |---|---|
 | Build workflow, this file, upstream `runner.yml` removed | Our CI; upstream's full CI matrix should not run on this fork. |
+| Billboard stability on double builds (backport of unmerged upstream godotengine/godot#116474) | Billboards jitter far from the origin in double builds (upstream #111521). |

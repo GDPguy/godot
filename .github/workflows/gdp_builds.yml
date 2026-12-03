@@ -1,10 +1,10 @@
 name: GDP builds
 
 # Double-precision editors and export templates (Linux and Windows).
-# Branch pushes upload workflow artifacts; a tag like 4.7.2-gdp.1 also publishes a GitHub release.
+# Engine patches are batched: pushing to gdp/** builds nothing. Tagging a release (e.g. 4.7.2-gdp.1)
+# builds and publishes it; a manual run (workflow_dispatch) builds artifacts for testing a batch.
 "on":
   push:
-    branches: ["gdp/**"]
     tags: ["*-gdp.*"]
   workflow_dispatch:
 

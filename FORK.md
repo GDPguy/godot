@@ -14,6 +14,9 @@ Upstream Godot stable releases plus a short stack of patches, compiled with `pre
 
 ## Releases
 
+Patches are batched: commits land on the branch without building, and a release is tagged when a batch
+is ready (or built manually with the workflow's "Run workflow" button to test it).
+
 Tags are `<upstream version>-gdp.<n>`, e.g. `4.7.2-gdp.1`. `.github/workflows/gdp_builds.yml` builds the
 editor and debug/release export templates for Linux (Ubuntu 22.04, glibc <= 2.35) and Windows (MSVC),
 and publishes them with `extension_api.json` and `SHA256SUMS`. GDExtensions must be built against that

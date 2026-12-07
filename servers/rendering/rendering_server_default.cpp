@@ -35,6 +35,7 @@
 #include "core/profiling/profiling.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
+#include "servers/rendering/renderer_rd/frame_generation.h"
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -76,6 +77,9 @@ void RenderingServerDefault::request_frame_drawn_callback(const Callable &p_call
 void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	GodotProfileZoneGroupedFirst(_profile_zone, "rasterizer->begin_frame");
 	RSG::rasterizer->begin_frame(frame_step);
+	if (FrameGeneration *frame_generation = FrameGeneration::get_singleton()) {
+		frame_generation->begin_frame(RSG::rasterizer->get_frame_number(), p_swap_buffers);
+	}
 
 	TIMESTAMP_BEGIN()
 
@@ -260,6 +264,11 @@ void RenderingServerDefault::_init() {
 }
 
 void RenderingServerDefault::_finish() {
+	if (FrameGeneration *frame_generation = FrameGeneration::get_singleton()) {
+		frame_generation->shutdown();
+		memdelete(frame_generation);
+	}
+
 	if (test_cube.is_valid()) {
 		free_rid(test_cube);
 	}

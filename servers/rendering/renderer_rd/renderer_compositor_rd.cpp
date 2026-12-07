@@ -36,20 +36,45 @@
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+#include "servers/rendering/renderer_rd/frame_generation.h"
+#include "servers/rendering/renderer_rd/frame_generation_wsi.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
+	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
+	if (frame_generation && p_amount > 0 && p_screen == DisplayServerEnums::MAIN_WINDOW_ID) {
+		const RID target = frame_generation->take_candidate(p_screen, p_render_targets[0].render_target, p_amount);
+		if (target.is_valid()) {
+			FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(p_screen), true);
+			RenderingServerTypes::BlitToScreen generated_blit = p_render_targets[0];
+			generated_blit.render_target = target;
+			if (_blit_render_targets_to_screen(p_screen, &generated_blit, 1)) {
+				RD::get_singleton()->swap_buffers(true);
+			}
+			frame_generation->generated_presented(present);
+		}
+		if (p_amount == 1 && frame_generation->tracks_real_blit(p_render_targets[0].render_target)) {
+			FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(p_screen), false);
+			const bool drawn = _blit_render_targets_to_screen(p_screen, p_render_targets, p_amount);
+			frame_generation->mark_real_blit(drawn, present.recreate);
+			return;
+		}
+	}
+	_blit_render_targets_to_screen(p_screen, p_render_targets, p_amount);
+}
+
+bool RendererCompositorRD::_blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
 	Error err = RD::get_singleton()->screen_prepare_for_drawing(p_screen);
 	if (err != OK) {
-		// Window is minimized and does not have valid swapchain, skip drawing without printing errors.
-		return;
+		// The swapchain may be unavailable while the window is minimized or being resized.
+		return false;
 	}
 
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin_for_screen(p_screen);
-	ERR_FAIL_COND(draw_list == RD::INVALID_ID);
+	ERR_FAIL_COND_V(draw_list == RD::INVALID_ID, false);
 
 	const RD::ColorSpace color_space = RD::get_singleton()->screen_get_color_space(p_screen);
 	const float reference_luminance = RD::get_singleton()->get_context_driver()->window_get_hdr_output_reference_luminance(p_screen);
@@ -61,18 +86,26 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
 		ERR_CONTINUE(rd_texture.is_null());
 
-		HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
-		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
-			Vector<RD::Uniform> uniforms;
-			RD::Uniform u;
-			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
-			u.binding = 0;
-			u.append_id(blit.sampler);
-			u.append_id(rd_texture);
-			uniforms.push_back(u);
-			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
+		RID uniform_set;
+		FrameGenerationPresent *present = FrameGenerationPresent::current;
+		if (unlikely(present && present->generated)) {
+			RD::Uniform uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ blit.sampler, rd_texture }));
+			uniform_set = uniform_set_cache->get_cache(blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0, uniform);
+		} else {
+			HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
+			if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
+				Vector<RD::Uniform> uniforms;
+				RD::Uniform u;
+				u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+				u.binding = 0;
+				u.append_id(blit.sampler);
+				u.append_id(rd_texture);
+				uniforms.push_back(u);
+				RID new_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
 
-			it = render_target_descriptors.insert(rd_texture, uniform_set);
+				it = render_target_descriptors.insert(rd_texture, new_uniform_set);
+			}
+			uniform_set = it->value;
 		}
 
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
@@ -80,7 +113,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 
 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
-		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, it->value, 0);
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
 
 		// We need to invert the phone rotation.
 		const int screen_rotation_degrees = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
@@ -118,9 +151,11 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	}
 
 	RD::get_singleton()->draw_list_end();
+	return true;
 }
 
 void RendererCompositorRD::begin_frame(double frame_step) {
+	FrameGenerationPresent::timestamp_result_slot = -1;
 	frame++;
 	delta = frame_step;
 	time += frame_step;
@@ -133,7 +168,17 @@ void RendererCompositorRD::begin_frame(double frame_step) {
 }
 
 void RendererCompositorRD::end_frame(bool p_present) {
-	RD::get_singleton()->swap_buffers(p_present);
+	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
+	if (frame_generation && p_present && frame_generation->should_track_real_present()) {
+		FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID), false);
+		RD::get_singleton()->swap_buffers(true);
+		frame_generation->finish_frame(present.result == FrameGenerationPresent::ACCEPTED);
+	} else {
+		RD::get_singleton()->swap_buffers(p_present);
+		if (frame_generation) {
+			frame_generation->finish_frame(false);
+		}
+	}
 }
 
 void RendererCompositorRD::initialize() {

@@ -35,6 +35,7 @@
 #include "core/os/os.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/vulkan/vulkan_hooks.h"
+#include "servers/rendering/renderer_rd/frame_generation_wsi.h"
 
 #include <thirdparty/misc/smolv.h>
 
@@ -3329,6 +3330,14 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
 			swap_chain->image_index = UINT_MAX;
+			FrameGenerationPresent *present = FrameGenerationPresent::current;
+			if (unlikely(present && present->surface == swap_chain->surface)) {
+				const bool accepted = results[i] == VK_SUCCESS || results[i] == VK_SUBOPTIMAL_KHR;
+				present->result = accepted && (err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR)
+						? FrameGenerationPresent::ACCEPTED
+						: FrameGenerationPresent::SUBMITTED;
+				present->recreate = results[i] == VK_ERROR_OUT_OF_DATE_KHR || err == VK_ERROR_OUT_OF_DATE_KHR;
+			}
 			if (results[i] == VK_ERROR_OUT_OF_DATE_KHR) {
 				context_driver->surface_set_needs_resize(swap_chain->surface, true);
 				any_result_is_out_of_date = true;
@@ -3844,6 +3853,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	swap_create_info.clipped = true;
 	err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan swapchain (VkResult error %d).", err));
+	swap_chain->present_mode = present_mode;
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	if (swappy_frame_pacer_enable) {
@@ -3997,6 +4007,20 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 		return FramebufferID();
 	}
 
+	FrameGenerationPresent *present = FrameGenerationPresent::current;
+	const bool generated = present && present->generated && present->surface == swap_chain->surface;
+	if (unlikely(generated)) {
+		if (swap_chain->present_mode != VK_PRESENT_MODE_FIFO_KHR ||
+				context_driver->surface_get_vsync_mode(swap_chain->surface) != DisplayServerEnums::VSYNC_ENABLED) {
+			return FramebufferID();
+		}
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+		if (swappy_frame_pacer_enable) {
+			return FramebufferID();
+		}
+#endif
+	}
+
 	VkResult err;
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	uint32_t semaphore_index = 0;
@@ -4023,7 +4047,7 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 	swap_chain->command_queues_acquired.push_back(command_queue);
 	swap_chain->command_queues_acquired_semaphores.push_back(semaphore_index);
 
-	err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, &swap_chain->image_index);
+	err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, generated ? 0 : UINT64_MAX, semaphore, VK_NULL_HANDLE, &swap_chain->image_index);
 	if (err == VK_ERROR_OUT_OF_DATE_KHR) {
 		// Out of date leaves the semaphore in a signaled state that will never finish, so it's necessary to recreate it.
 		bool semaphore_recreated = _recreate_image_semaphore(command_queue, semaphore_index, true);
@@ -4033,7 +4057,12 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 		r_resize_required = true;
 		return FramebufferID();
 	} else if (err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR) {
-		// Swap chain failed to present but the reason is unknown.
+		if (generated) {
+			// No image was acquired and the semaphore has not been signaled.
+			_release_image_semaphore(command_queue, semaphore_index, true);
+			command_queue->free_image_semaphores.push_back(semaphore_index);
+		}
+		// Swap chain failed to acquire an image.
 		// Refer to the comment in command_queue_present() as to why VK_SUBOPTIMAL_KHR is handled the same as VK_SUCCESS.
 		return FramebufferID();
 	}

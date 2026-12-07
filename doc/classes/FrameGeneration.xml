@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="FrameGeneration" inherits="Object" api_type="core" experimental="The backend and presentation contract may change." xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+	<brief_description>
+		Controls intermediate frame presentation for a 3D viewport.
+	</brief_description>
+	<description>
+		Frame generation can present one intermediate image between consecutive real frames on Vulkan Forward+ with FIFO presentation. The target is a mono 3D viewport attached to the main window with a single screen blit. Frame generation leaves VSync and the frame-rate limit under application control.
+		Configuration changes apply at the start of a real render frame. They can also be requested from backend callbacks. Generated presents leave the simulation, camera jitter, and temporal scene history on the real-frame timeline.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="get_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns a snapshot of capability ([code]supported[/code]), [code]fallback_reason[/code], and the requested [enum DisplayServer.VSyncMode] ([code]present_mode[/code], or [code]-1[/code] when unknown). [code]real_frames[/code] counts captured real renders. [code]real_accepted[/code], [code]generated_submitted[/code], [code]generated_accepted[/code], and [code]generated_dropped[/code] are cumulative while the singleton exists. [code]queue_depth[/code] counts candidates waiting for submission inside the engine. Submission and acceptance describe Vulkan presentation requests. Display timing is unavailable.
+			</description>
+		</method>
+		<method name="reset_history">
+			<return type="void" />
+			<description>
+				Marks the next frame as a discontinuity. Call this after abrupt changes such as camera cuts, teleports, and changes to the coordinate origin.
+			</description>
+		</method>
+		<method name="set_backend">
+			<return type="int" enum="Error" />
+			<param index="0" name="backend" type="FrameGenerationBackend" />
+			<param index="1" name="api_version" type="int" />
+			<description>
+				Sets the backend for [constant MODE_BACKEND]. Pass [code]null[/code] to detach it. [param api_version] must equal [constant API_VERSION]. Keep a backend's code loaded until the render thread has applied detachment.
+			</description>
+		</method>
+		<method name="set_enabled">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>
+				Enables or disables intermediate presentation. Frame generation starts disabled.
+			</description>
+		</method>
+		<method name="set_mode">
+			<return type="void" />
+			<param index="0" name="mode" type="int" enum="FrameGeneration.Mode" />
+			<description>
+				Selects the source of intermediate images.
+			</description>
+		</method>
+		<method name="set_target_viewport">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+				Selects the viewport by its render-server RID, as returned by [method Viewport.get_viewport_rid]. Pass an empty [RID] to clear the selection.
+			</description>
+		</method>
+	</methods>
+	<constants>
+		<constant name="API_VERSION" value="1">
+			The required version of the backend interface.
+		</constant>
+		<constant name="MODE_DUPLICATE" value="0" enum="Mode">
+			Present the last accepted real frame again, including its canvas, to diagnose presentation.
+		</constant>
+		<constant name="MODE_BACKEND" value="1" enum="Mode">
+			Pass the scene inputs to the registered backend. The engine draws the current canvas over accepted backend output. Canvas SDF and 2D MSAA are currently unsupported in this mode. Viewports using a canvas background are unsupported in both modes.
+		</constant>
+	</constants>
+</class>

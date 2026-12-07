@@ -39,6 +39,7 @@
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/frame_generation.h"
 #include "servers/rendering/renderer_scene_occlusion_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_method.h"
@@ -383,6 +384,11 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 	}
 
 	bool can_draw_3d = RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d;
+	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
+	const bool frame_generation_target = frame_generation && frame_generation->is_target(p_viewport->self);
+	if (unlikely(frame_generation_target)) {
+		frame_generation->select_viewport(p_viewport->render_target, can_draw_3d ? p_viewport->camera : RID(), p_viewport->viewport_to_screen, !p_viewport->use_xr && p_viewport->view_count == 1, scenario_draw_canvas_bg || force_clear_render_target, p_viewport->transparent_bg, p_viewport->msaa_2d);
+	}
 
 	if ((scenario_draw_canvas_bg || can_draw_3d) && !p_viewport->render_buffers.is_valid()) {
 		//wants to draw 3D but there is no render buffer, create
@@ -717,6 +723,15 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 
 			if (RSG::canvas->was_sdf_used()) {
 				p_viewport->sdf_active = true;
+				if (unlikely(frame_generation_target)) {
+					frame_generation->reject_canvas_sdf(p_viewport->render_target);
+				}
+			}
+			if (unlikely(frame_generation_target)) {
+				const RID generated_target = frame_generation->get_canvas_target(p_viewport->render_target);
+				if (generated_target.is_valid()) {
+					RSG::canvas->render_canvas(generated_target, canvas, xform, canvas_lights, canvas_directional_lights, clip_rect, p_viewport->texture_filter, p_viewport->texture_repeat, p_viewport->snap_2d_transforms_to_pixel, p_viewport->snap_2d_vertices_to_pixel, p_viewport->canvas_cull_mask, nullptr);
+				}
 			}
 
 			if (scenario_draw_canvas_bg && E.key.get_layer() >= scenario_canvas_max_layer) {
@@ -755,6 +770,10 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 	if (RSG::texture_storage->render_target_get_msaa_needs_resolve(p_viewport->render_target)) {
 		WARN_PRINT_ONCE("2D MSAA is enabled while there is no 2D content. Disable 2D MSAA for better performance.");
 		RSG::texture_storage->render_target_do_msaa_resolve(p_viewport->render_target);
+	}
+
+	if (unlikely(frame_generation_target)) {
+		frame_generation->finish_viewport(p_viewport->render_target);
 	}
 
 	if (p_viewport->measure_render_time) {
@@ -1738,7 +1757,8 @@ int RendererViewport::get_total_draw_calls_used() const {
 }
 
 int RendererViewport::get_num_viewports_with_motion_vectors() const {
-	return num_viewports_with_motion_vectors;
+	const FrameGeneration *frame_generation = FrameGeneration::get_singleton();
+	return num_viewports_with_motion_vectors + (frame_generation && frame_generation->needs_motion_history() ? 1 : 0);
 }
 
 RendererViewport::RendererViewport() {

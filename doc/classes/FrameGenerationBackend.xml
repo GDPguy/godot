@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="FrameGenerationBackend" inherits="RefCounted" api_type="core" experimental="The backend and presentation contract may change." xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+	<brief_description>
+		Render-thread callback interface for generating intermediate scene images.
+	</brief_description>
+	<description>
+		Implement this class in a script or extension and register it through [method FrameGeneration.set_backend]. All callbacks execute on the rendering thread. Record GPU work through the main [RenderingDevice] and close any open lists before returning. The engine owns acquisition and presentation. Avoid waiting, calling back into the render loop, or modifying scene objects from callbacks.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="_generate_frame" qualifiers="virtual">
+			<return type="Dictionary" />
+			<param index="0" name="inputs" type="Dictionary" />
+			<param index="1" name="output_texture" type="RID" />
+			<param index="2" name="alpha" type="float" />
+			<description>
+				Called after 3D post-processing and before canvas composition. [param alpha] is the fraction of the interval from the previous real frame to the current real frame. Record writes to the entire [param output_texture], then return a dictionary with an integer [code]status[/code] ([constant OK], [constant SKIPPED], or [constant ERROR]) and an optional [StringName] [code]reason[/code]. Treat all supplied RIDs as borrowed for recording within this callback. Store history in textures owned by the backend. The engine leases [param output_texture] for storage writes at output resolution with the format and encoding of [code]color[/code].
+				The input dictionary contains these fields:
+				[b][code]api_version[/code][/b], [b][code]viewport[/code][/b], and [b][code]window[/code][/b]: Backend API version, target viewport RID, and display window ID.
+				[b][code]real_frame_id[/code][/b], [b][code]time_usec[/code][/b], and [b][code]generation_epoch[/code][/b]: Real render sequence number, monotonic microsecond timestamp, and continuity epoch.
+				[b][code]color[/code][/b] and [b][code]color_encoding[/code][/b]: Tonemapped scene at [code]output_size[/code] before canvas. The texture format is RGBA8 UNORM with [code]srgb[/code] encoding or RGBA16F with [code]linear[/code] encoding.
+				[b][code]depth[/code][/b] and [b][code]motion[/code][/b]: Resolved textures at [code]render_size[/code]. Depth uses reverse-Z. RG16F motion is previous UV minus current UV with jitter removed and the viewport Y axis pointing down. Pixels without a valid motion write may contain a background clear value.
+				[b][code]inv_projection[/code][/b] and [b][code]cur_clip_to_prev_clip[/code][/b]: Jitter-free [Projection] transforms in Vulkan clip space. The second transform uses relative camera coordinates. [b][code]jitter[/code][/b] is the current projection jitter in clip coordinates.
+				[b][code]render_size[/code][/b] and [b][code]output_size[/code][/b]: [Vector2i] sizes for the internal 3D render and final scene.
+				[b][code]discontinuity[/code][/b]: [code]true[/code] for the first usable real input after a reset or gap. Use this input to seed history for the next frame.
+			</description>
+		</method>
+		<method name="_reset_history" qualifiers="virtual">
+			<return type="void" />
+			<param index="0" name="reason" type="StringName" />
+			<description>
+				Clears backend history. The reason is [code]discontinuity[/code] before receiving a new series of inputs, [code]backend_detached[/code] when the active backend is replaced or disabled, or [code]shutdown[/code] while the render device is still available. Release backend-owned GPU resources on detachment and shutdown.
+			</description>
+		</method>
+	</methods>
+	<constants>
+		<constant name="OK" value="0" enum="Status">
+			The output was recorded successfully. Presentation is attempted when an eligible intermediate slot is available.
+		</constant>
+		<constant name="SKIPPED" value="1" enum="Status">
+			Skip this intermediate and allow the current real input to seed history.
+		</constant>
+		<constant name="ERROR" value="2" enum="Status">
+			Skip this intermediate and invalidate history.
+		</constant>
+	</constants>
+</class>

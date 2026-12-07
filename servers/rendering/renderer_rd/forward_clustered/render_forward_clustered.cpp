@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_rd/frame_generation.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -1725,6 +1726,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RENDER_TIMESTAMP("Prepare 3D Scene");
 
+	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
+	const RID render_target = rb->get_render_target();
+	if (unlikely(frame_generation && frame_generation->is_capture_target(render_target)) &&
+			is_environment(p_render_data->environment) && environment_get_background(p_render_data->environment) == RSE::ENV_BG_CANVAS) {
+		frame_generation->reject_canvas_background(render_target);
+	}
+	const bool frame_generation_motion = frame_generation && frame_generation->needs_motion(render_target);
+
 	// get info about our rendering effects
 	bool ce_needs_motion_vectors = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
 	bool ce_needs_normal_roughness = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_ROUGHNESS);
@@ -1807,7 +1816,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool motion_vectors_required;
 	if (using_debug_mvs) {
 		motion_vectors_required = true;
-	} else if (ce_needs_motion_vectors) {
+	} else if (ce_needs_motion_vectors || frame_generation_motion) {
 		motion_vectors_required = true;
 	} else if (!is_reflection_probe && using_taa) {
 		motion_vectors_required = true;
@@ -2433,7 +2442,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RD::get_singleton()->draw_command_begin_label("Resolve");
 
 	if (rb_data.is_valid() && use_msaa) {
-		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors) && rb->has_velocity_buffer(true);
+		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || frame_generation_motion) && rb->has_velocity_buffer(true);
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 			RD::get_singleton()->texture_resolve_multisample(rb->get_color_msaa(v), rb->get_internal_texture(v));
 			resolve_effects->resolve_depth(rb->get_depth_msaa(v), rb->get_depth_texture(v), rb->get_internal_size(), texture_multisamples[msaa]);
@@ -2566,6 +2575,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			sdfgi->debug_draw(p_render_data->scene_data->view_count, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, size.x, size.y, rb->get_render_target(), source_texture, view_rids);
 		}
+	}
+	if (unlikely(frame_generation && frame_generation->is_capture_target(render_target))) {
+		Projection correction;
+		correction.set_depth_correction(p_render_data->scene_data->flip_y);
+		frame_generation->capture(render_target, frame_generation_motion ? rb->get_depth_texture() : RID(),
+				frame_generation_motion ? rb->get_velocity_buffer(false) : RID(), rb->get_internal_size(),
+				p_render_data->scene_data->cam_transform, correction * p_render_data->scene_data->cam_projection,
+				p_render_data->scene_data->taa_jitter);
 	}
 }
 

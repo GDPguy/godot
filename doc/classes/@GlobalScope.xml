@@ -1572,6 +1572,9 @@
 		<member name="EngineDebugger" type="EngineDebugger" setter="" getter="">
 			The [EngineDebugger] singleton.
 		</member>
+		<member name="FrameGeneration" type="FrameGeneration" setter="" getter="">
+			The [FrameGeneration] singleton.
+		</member>
 		<member name="GDExtensionManager" type="GDExtensionManager" setter="" getter="">
 			The [GDExtensionManager] singleton.
 		</member>

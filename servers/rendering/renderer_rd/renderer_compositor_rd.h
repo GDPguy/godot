@@ -117,6 +117,8 @@ protected:
 	BlitPipelines _get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format);
 	float _compute_reference_multiplier(RD::ColorSpace p_color_space, const float p_reference_luminance, const float p_linear_luminance_scale);
 
+	bool _blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount);
+
 public:
 	virtual RendererUtilities *get_utilities() override { return utilities; }
 	virtual RendererLightStorage *get_light_storage() override { return light_storage; }

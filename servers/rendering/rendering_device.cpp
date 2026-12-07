@@ -39,6 +39,7 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
+#include "servers/rendering/renderer_rd/frame_generation_wsi.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_shader_container.h"
 #include "servers/rendering/shader_include_db.h"
@@ -5381,6 +5382,18 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), ERR_CANT_CREATE, "A swap chain was not created for the screen.");
 
+	FrameGenerationPresent *present = FrameGenerationPresent::current;
+	const bool generated = present && present->generated && present->surface == context->surface_get_from_window(p_screen);
+	if (unlikely(generated)) {
+		if (main_queue != present_queue) {
+			present->separate_queue = true;
+			return ERR_UNAVAILABLE;
+		}
+		if (!frames[frame].swap_chains_to_present.is_empty()) {
+			return ERR_BUSY;
+		}
+	}
+
 	// Erase the framebuffer corresponding to this screen from the map in case any of the operations fail.
 	screen_framebuffers.erase(p_screen);
 
@@ -5398,6 +5411,12 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	bool resize_required = false;
 	RDD::FramebufferID framebuffer = driver->swap_chain_acquire_framebuffer(main_queue, it->value, resize_required);
 	if (resize_required) {
+		if (present && present->surface == context->surface_get_from_window(p_screen)) {
+			present->recreate = true;
+			if (generated) {
+				return ERR_BUSY;
+			}
+		}
 		// Flush everything so nothing can be using the swap chain before resizing it.
 		_flush_and_stall_for_all_frames();
 
@@ -7879,6 +7898,10 @@ void RenderingDevice::swap_buffers(bool p_present) {
 
 	GodotProfileZoneGrouped(_profile_zone, "_begin_frame");
 	_begin_frame(true);
+	FrameGenerationPresent *present = FrameGenerationPresent::current;
+	if (unlikely(present && present->generated)) {
+		FrameGenerationPresent::timestamp_result_slot = frame;
+	}
 }
 
 void RenderingDevice::submit() {
@@ -8829,29 +8852,34 @@ uint64_t RenderingDevice::get_device_allocs_by_object_type(uint32_t type) const 
 
 uint32_t RenderingDevice::get_captured_timestamps_count() const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	return frames[frame].timestamp_result_count;
+	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
+	return frames[result_slot].timestamp_result_count;
 }
 
 uint64_t RenderingDevice::get_captured_timestamps_frame() const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	return frames[frame].index;
+	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
+	return frames[result_slot].index;
 }
 
 uint64_t RenderingDevice::get_captured_timestamp_gpu_time(uint32_t p_index) const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[frame].timestamp_result_count, 0);
-	return driver->timestamp_query_result_to_time(frames[frame].timestamp_result_values[p_index]);
+	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[result_slot].timestamp_result_count, 0);
+	return driver->timestamp_query_result_to_time(frames[result_slot].timestamp_result_values[p_index]);
 }
 
 uint64_t RenderingDevice::get_captured_timestamp_cpu_time(uint32_t p_index) const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[frame].timestamp_result_count, 0);
-	return frames[frame].timestamp_cpu_result_values[p_index];
+	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[result_slot].timestamp_result_count, 0);
+	return frames[result_slot].timestamp_cpu_result_values[p_index];
 }
 
 String RenderingDevice::get_captured_timestamp_name(uint32_t p_index) const {
-	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[frame].timestamp_result_count, String());
-	return frames[frame].timestamp_result_names[p_index];
+	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[result_slot].timestamp_result_count, String());
+	return frames[result_slot].timestamp_result_names[p_index];
 }
 
 uint64_t RenderingDevice::limit_get(Limit p_limit) const {

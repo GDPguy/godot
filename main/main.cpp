@@ -77,6 +77,7 @@
 #include "servers/display/display_server.h"
 #include "servers/movie_writer/movie_writer.h"
 #include "servers/register_server_types.h"
+#include "servers/rendering/renderer_rd/frame_generation.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -5230,6 +5231,10 @@ void Main::cleanup(bool p_force) {
 		input->flush_frame_parsed_events();
 	}
 #endif
+
+	if (FrameGeneration *frame_generation = FrameGeneration::get_singleton()) {
+		frame_generation->shutdown();
+	}
 
 	GDExtensionManager::get_singleton()->shutdown();
 

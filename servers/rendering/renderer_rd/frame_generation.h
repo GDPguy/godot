@@ -1,0 +1,180 @@
+/**************************************************************************/
+/*  frame_generation.h                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include "core/math/projection.h"
+#include "core/math/transform_3d.h"
+#include "core/object/gdvirtual.gen.h"
+#include "core/object/ref_counted.h"
+#include "core/os/mutex.h"
+#include "core/templates/safe_refcount.h"
+#include "core/variant/dictionary.h"
+#include "servers/display/display_server_enums.h"
+#include "servers/rendering/rendering_server_enums.h"
+
+#include <atomic>
+
+struct FrameGenerationPresent;
+
+class FrameGenerationBackend : public RefCounted {
+	GDCLASS(FrameGenerationBackend, RefCounted);
+
+	friend class FrameGeneration;
+	GDVIRTUAL3R(Dictionary, _generate_frame, Dictionary, RID, double)
+	GDVIRTUAL1(_reset_history, StringName)
+
+protected:
+	static void _bind_methods();
+
+public:
+	enum Status {
+		OK,
+		SKIPPED,
+		ERROR,
+	};
+};
+
+VARIANT_ENUM_CAST(FrameGenerationBackend::Status);
+
+class FrameGeneration : public Object {
+	GDCLASS(FrameGeneration, Object);
+
+public:
+	enum Mode {
+		MODE_DUPLICATE,
+		MODE_BACKEND,
+	};
+
+	static constexpr int API_VERSION = 1;
+
+private:
+	static FrameGeneration *singleton;
+
+	struct Configuration {
+		bool enabled = false;
+		RID viewport;
+		Mode mode = MODE_DUPLICATE;
+		Ref<FrameGenerationBackend> backend;
+	};
+
+	struct Stats {
+		bool supported = false;
+		StringName fallback_reason;
+		int present_mode = -1;
+		uint64_t real_frames = 0;
+		uint64_t real_accepted = 0;
+		uint64_t generated_submitted = 0;
+		uint64_t generated_accepted = 0;
+		uint64_t generated_dropped = 0;
+	};
+
+	mutable Mutex mutex;
+	Configuration requested;
+	Stats published;
+	std::atomic<bool> configuration_dirty{ false };
+	SafeNumeric<uint32_t> queue_depth{ 0 };
+	bool stopped = false;
+
+	// Render-thread state.
+	Configuration active;
+	Stats stats;
+	uint64_t generation_epoch = 0;
+	uint64_t real_frame_id = 0;
+	uint64_t time_usec = 0;
+	uint64_t last_time_usec = 0;
+	uint64_t last_interval_usec = 0;
+	uint64_t deadline_usec = 0;
+	uint64_t last_real_id = 0;
+
+	RID selected_target;
+	RID selected_camera;
+	bool selected_transparent = false;
+	bool rendered = false;
+	bool history_ready = false;
+	bool real_blit = false;
+	bool can_capture = false;
+	bool have_history = false;
+	bool separate_present_queue = false;
+	bool candidate = false;
+
+	RID output_target;
+	RID duplicate_history;
+	Size2i output_size;
+	Size2i render_size;
+	bool use_hdr = false;
+	bool use_debanding = false;
+	bool transparent = false;
+	Transform3D previous_transform;
+	Projection previous_projection;
+	RID previous_camera;
+
+	void _discard_history();
+	void _free_targets();
+	void _publish();
+	void _ensure_target(RID &r_target);
+	void _shutdown_on_render_thread();
+
+protected:
+	static void _bind_methods();
+
+public:
+	static FrameGeneration *get_singleton() { return singleton; }
+	FrameGeneration();
+	~FrameGeneration();
+
+	void set_enabled(bool p_enabled);
+	void set_target_viewport(RID p_viewport);
+	void set_mode(Mode p_mode);
+	Error set_backend(const Ref<FrameGenerationBackend> &p_backend, int p_api_version);
+	void reset_history();
+	Dictionary get_stats() const;
+	void shutdown();
+
+	void begin_frame(uint64_t p_real_frame_id, bool p_present);
+	bool is_target(RID p_viewport) const { return active.enabled && active.viewport == p_viewport; }
+	void select_viewport(RID p_target, RID p_camera, DisplayServerEnums::WindowID p_window, bool p_mono, bool p_canvas_background, bool p_transparent, RSE::ViewportMSAA p_canvas_msaa);
+	bool is_capture_target(RID p_render_target) const { return can_capture && selected_target.is_valid() && selected_target == p_render_target; }
+	bool needs_motion(RID p_render_target) const { return active.mode == MODE_BACKEND && is_capture_target(p_render_target); }
+	bool needs_motion_history() const { return can_capture && active.mode == MODE_BACKEND && active.backend.is_valid(); }
+	void capture(RID p_target, RID p_depth, RID p_motion, const Size2i &p_render_size, const Transform3D &p_transform, const Projection &p_projection, const Vector2 &p_jitter);
+	RID get_canvas_target(RID p_target) const;
+	void reject_canvas_sdf(RID p_target);
+	void reject_canvas_background(RID p_target);
+	void finish_viewport(RID p_target);
+	RID take_candidate(DisplayServerEnums::WindowID p_window, RID p_target, int p_blit_count);
+	void generated_presented(const FrameGenerationPresent &p_present);
+	bool tracks_real_blit(RID p_target) const { return rendered && selected_target == p_target; }
+	void mark_real_blit(bool p_drawn, bool p_recreated);
+	bool should_track_real_present() const { return active.enabled && real_blit; }
+	void finish_frame(bool p_real_accepted);
+};
+
+VARIANT_ENUM_CAST(FrameGeneration::Mode);

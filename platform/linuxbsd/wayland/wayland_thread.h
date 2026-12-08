@@ -657,6 +657,10 @@ private:
 		SafeFlag thread_done;
 		Mutex mutex;
 
+		// Written by destroy() after setting thread_done, so the events thread leaves poll() even
+		// when another thread has already read everything the compositor sent.
+		int wake_pipe[2] = { -1, -1 };
+
 		struct wl_display *wl_display = nullptr;
 	};
 

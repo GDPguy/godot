@@ -3818,9 +3818,12 @@ void WaylandThread::_poll_events_thread(void *p_data) {
 	ERR_FAIL_NULL(data);
 	ERR_FAIL_NULL(data->wl_display);
 
-	struct pollfd poll_fd = {};
+	struct pollfd poll_fds[2] = {};
+	struct pollfd &poll_fd = poll_fds[0];
 	poll_fd.fd = wl_display_get_fd(data->wl_display);
 	poll_fd.events = POLLIN;
+	poll_fds[1].fd = data->wake_pipe[0];
+	poll_fds[1].events = POLLIN;
 
 	while (true) {
 		// Empty the event queue while it's full.
@@ -3850,8 +3853,11 @@ void WaylandThread::_poll_events_thread(void *p_data) {
 
 		wl_display_flush(data->wl_display);
 
-		// Wait for the event file descriptor to have new data.
-		poll(&poll_fd, 1, -1);
+		// Wait for the event file descriptor to have new data, or for destroy() to wake us. The flag is
+		// checked first: the shutdown roundtrip may already have been read by another thread.
+		if (!data->thread_done.is_set()) {
+			poll(poll_fds, poll_fds[1].fd >= 0 ? 2 : 1, -1);
+		}
 
 		if (data->thread_done.is_set()) {
 			wl_display_cancel_read(data->wl_display);
@@ -5679,6 +5685,11 @@ Error WaylandThread::init() {
 	// Update the cursor.
 	cursor_set_shape(DisplayServerEnums::CURSOR_ARROW);
 
+	if (pipe2(thread_data.wake_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+		// Without the pipe, shutdown falls back to waking the thread with a roundtrip only.
+		thread_data.wake_pipe[0] = -1;
+		thread_data.wake_pipe[1] = -1;
+	}
 	events_thread.start(_poll_events_thread, &thread_data);
 
 	initialized = true;
@@ -6278,12 +6289,23 @@ void WaylandThread::destroy() {
 
 	if (wl_display && events_thread.is_started()) {
 		thread_data.thread_done.set();
+		if (thread_data.wake_pipe[1] >= 0) {
+			const char wake = 1;
+			[[maybe_unused]] const ssize_t written = write(thread_data.wake_pipe[1], &wake, 1);
+		}
 
 		// By sending a roundtrip message we're unblocking the polling thread so that
 		// it can realize that it's done and also handle every event that's left.
 		wl_display_roundtrip(wl_display);
 
 		events_thread.wait_to_finish();
+	}
+
+	for (int &fd : thread_data.wake_pipe) {
+		if (fd >= 0) {
+			close(fd);
+			fd = -1;
+		}
 	}
 
 	if (!windows.is_empty()) {

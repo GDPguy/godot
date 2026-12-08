@@ -3455,6 +3455,7 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 		}
 		const VkResult result = driver.device_functions.QueuePresentKHR(queue.queue, &info);
 		queue.submit_mutex.unlock();
+		stats.record_blocking(p_generated ? FrameGeneration::BLOCKING_GENERATED_PRESENT : FrameGeneration::BLOCKING_REAL_PRESENT, OS::get_singleton()->get_ticks_usec() - now);
 
 		const bool accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
 		if (!accepted) {
@@ -3950,6 +3951,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 
 	if (timed_swap_chain) {
 		FramePresenter &presenter = *frame_presenter;
+		const uint64_t handoff_start_usec = OS::get_singleton()->get_ticks_usec();
 		MutexLock lock(presenter.mutex);
 		FramePresenter::Slot slot;
 		slot.image = timed_swap_chain->image_index;
@@ -3967,6 +3969,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			slot.semaphore = timed_swap_chain->present_semaphores[slot.image];
 			presenter.enqueue_real(slot);
 		}
+		presenter.stats.record_blocking(FrameGeneration::BLOCKING_HANDOFF, OS::get_singleton()->get_ticks_usec() - handoff_start_usec);
 		return OK;
 	}
 
@@ -4758,6 +4761,20 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 	const bool tracked = present && present->surface == swap_chain->surface;
 	const bool generated = tracked && present->generated;
 	FramePresenter *presenter = frame_presenter && &frame_presenter->swap_chain == swap_chain ? frame_presenter : nullptr;
+	// Diagnostics: how long the render thread spends acquiring while the presenter is running.
+	struct AcquireTimer {
+		FrameGeneration *stats = nullptr;
+		uint64_t start_usec = 0;
+		~AcquireTimer() {
+			if (stats) {
+				stats->record_blocking(FrameGeneration::BLOCKING_ACQUIRE, OS::get_singleton()->get_ticks_usec() - start_usec);
+			}
+		}
+	} acquire_timer;
+	if (unlikely(presenter)) {
+		acquire_timer.stats = &presenter->stats;
+		acquire_timer.start_usec = OS::get_singleton()->get_ticks_usec();
+	}
 	if (unlikely(presenter)) {
 		bool invalidated;
 		{

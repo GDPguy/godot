@@ -147,6 +147,12 @@ private:
 	PresentIntervals display_intervals;
 	const char *display_timing_stage = nullptr;
 	HashMap<StringName, uint64_t> drop_counts;
+	// Recent durations of calls that can block presentation, for diagnostics (see get_stats()).
+	struct BlockingSamples {
+		uint32_t values[256] = {};
+		uint32_t next = 0;
+		uint32_t count = 0;
+	} blocking[4];
 	uint64_t real_accepted = 0;
 	uint64_t generated_submitted = 0;
 	uint64_t generated_accepted = 0;
@@ -257,6 +263,13 @@ public:
 
 	void record_present(bool p_generated, uint64_t p_frame_id, uint64_t p_target_usec, uint64_t p_call_usec, bool p_accepted, const char *p_drop_reason = nullptr);
 	void record_generated_submission();
+	enum Blocking {
+		BLOCKING_ACQUIRE, // render thread: acquiring a swapchain image, including waits for older slots
+		BLOCKING_HANDOFF, // render thread: handing a submitted image to the presenter
+		BLOCKING_REAL_PRESENT, // vkQueuePresentKHR for a real image
+		BLOCKING_GENERATED_PRESENT, // vkQueuePresentKHR for an intermediate image
+	};
+	void record_blocking(Blocking p_kind, uint64_t p_usec);
 	void record_present_wait(uint64_t p_usec, uint64_t p_frame_id, bool p_generated, uint64_t p_present_id);
 	void record_present_timing(uint64_t p_usec, uint64_t p_frame_id, bool p_generated, uint64_t p_present_id, const char *p_stage = "actual_present");
 	void set_present_queue_depth(uint32_t p_depth);

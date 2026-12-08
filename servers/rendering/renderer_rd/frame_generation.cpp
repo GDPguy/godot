@@ -236,6 +236,29 @@ Dictionary FrameGeneration::get_stats() const {
 		drops[drop.key] = drop.value;
 	}
 	result["drops_by_reason"] = drops;
+	static const char *blocking_names[] = { "acquire", "handoff", "real_present_call", "generated_present_call" };
+	Dictionary blocking_stats;
+	for (int i = 0; i < 4; i++) {
+		const BlockingSamples &samples = blocking[i];
+		if (!samples.count) {
+			continue;
+		}
+		LocalVector<uint32_t> values;
+		values.resize(samples.count);
+		uint64_t total = 0;
+		for (uint32_t j = 0; j < samples.count; j++) {
+			values[j] = samples.values[j];
+			total += samples.values[j];
+		}
+		values.sort();
+		Dictionary kind;
+		kind["samples"] = samples.count;
+		kind["mean_usec"] = total / samples.count;
+		kind["p95_usec"] = values[MIN(samples.count - 1, samples.count * 95 / 100)];
+		kind["max_usec"] = values[samples.count - 1];
+		blocking_stats[blocking_names[i]] = kind;
+	}
+	result["blocking"] = blocking_stats;
 	for (int i = 0; i < 2; i++) {
 		const PresentSlot &slot = last_present[i];
 		Dictionary timing;
@@ -300,6 +323,14 @@ void FrameGeneration::record_present(bool p_generated, uint64_t p_frame_id, uint
 	} else if (p_call_usec) {
 		present_failed.set();
 	}
+}
+
+void FrameGeneration::record_blocking(Blocking p_kind, uint64_t p_usec) {
+	MutexLock lock(mutex);
+	BlockingSamples &samples = blocking[p_kind];
+	samples.values[samples.next] = uint32_t(MIN(p_usec, uint64_t(UINT32_MAX)));
+	samples.next = (samples.next + 1) % std_size(samples.values);
+	samples.count = MIN(samples.count + 1, uint32_t(std_size(samples.values)));
 }
 
 void FrameGeneration::record_generated_submission() {

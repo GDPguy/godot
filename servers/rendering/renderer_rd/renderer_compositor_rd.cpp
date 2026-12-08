@@ -36,9 +36,9 @@
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/frame_generation.h"
 #include "servers/rendering/renderer_rd/frame_generation_wsi.h"
-#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
@@ -47,17 +47,19 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		const RID target = frame_generation->take_candidate(p_screen, p_render_targets[0].render_target, p_amount);
 		if (target.is_valid()) {
 			FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(p_screen), true);
+			frame_generation->configure_present(present);
 			RenderingServerTypes::BlitToScreen generated_blit = p_render_targets[0];
 			generated_blit.render_target = target;
 			if (_blit_render_targets_to_screen(p_screen, &generated_blit, 1)) {
-				RD::get_singleton()->swap_buffers(true);
+				RD::get_singleton()->present_intermediate();
 			}
 			frame_generation->generated_presented(present);
 		}
 		if (p_amount == 1 && frame_generation->tracks_real_blit(p_render_targets[0].render_target)) {
 			FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(p_screen), false);
+			present.frame_id = frame_generation->get_real_frame_id();
 			const bool drawn = _blit_render_targets_to_screen(p_screen, p_render_targets, p_amount);
-			frame_generation->mark_real_blit(drawn, present.recreate);
+			frame_generation->mark_real_blit(drawn, present);
 			return;
 		}
 	}
@@ -155,7 +157,6 @@ bool RendererCompositorRD::_blit_render_targets_to_screen(DisplayServerEnums::Wi
 }
 
 void RendererCompositorRD::begin_frame(double frame_step) {
-	FrameGenerationPresent::timestamp_result_slot = -1;
 	frame++;
 	delta = frame_step;
 	time += frame_step;
@@ -171,12 +172,13 @@ void RendererCompositorRD::end_frame(bool p_present) {
 	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
 	if (frame_generation && p_present && frame_generation->should_track_real_present()) {
 		FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID), false);
+		frame_generation->configure_present(present);
 		RD::get_singleton()->swap_buffers(true);
-		frame_generation->finish_frame(present.result == FrameGenerationPresent::ACCEPTED);
+		frame_generation->finish_frame(&present);
 	} else {
 		RD::get_singleton()->swap_buffers(p_present);
 		if (frame_generation) {
-			frame_generation->finish_frame(false);
+			frame_generation->finish_frame();
 		}
 	}
 }

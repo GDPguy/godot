@@ -58,6 +58,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 
 	struct CommandQueue;
 	struct SwapChain;
+	struct FramePresenter;
+	FramePresenter *frame_presenter = nullptr;
+	void _stop_frame_presenter();
 	struct CommandBufferInfo;
 	struct RenderPassInfo;
 	struct Framebuffer;
@@ -115,6 +118,11 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
 		PFN_vkAcquireNextImageKHR AcquireNextImageKHR = nullptr;
 		PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
+		PFN_vkWaitForPresentKHR WaitForPresentKHR = nullptr;
+		PFN_vkGetPastPresentationTimingGOOGLE GetPastPresentationTimingGOOGLE = nullptr;
+		PFN_vkSetSwapchainPresentTimingQueueSizeEXT SetSwapchainPresentTimingQueueSizeEXT = nullptr;
+		PFN_vkGetSwapchainTimeDomainPropertiesEXT GetSwapchainTimeDomainPropertiesEXT = nullptr;
+		PFN_vkGetPastPresentationTimingEXT GetPastPresentationTimingEXT = nullptr;
 		PFN_vkCreateRenderPass2KHR CreateRenderPass2KHR = nullptr;
 		PFN_vkCmdEndRenderPass2KHR EndRenderPass2KHR = nullptr;
 
@@ -347,6 +355,7 @@ private:
 	struct Fence {
 		VkFence vk_fence = VK_NULL_HANDLE;
 		CommandQueue *queue_signaled_from = nullptr;
+		bool generated_present = false;
 	};
 
 public:
@@ -438,6 +447,12 @@ private:
 		RenderPassID render_pass;
 		int pre_transform_rotation_degrees = 0;
 		uint32_t image_index = 0;
+		uint32_t recycled_image = UINT32_MAX;
+		uint64_t present_id = 0;
+		VkPresentStageFlagsEXT timing_stage = 0;
+		uint32_t pending_timing_queries = 0;
+		bool frame_generation_configured = false;
+		Queue *timed_present_queue = nullptr;
 #ifdef ANDROID_ENABLED
 		uint64_t refresh_duration = 0;
 #endif
@@ -445,6 +460,7 @@ private:
 
 	bool _determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space);
 	void _swap_chain_release(SwapChain *p_swap_chain);
+	VkPresentStageFlagsEXT _swap_chain_get_timing_stage(SwapChain *p_swap_chain);
 
 public:
 	virtual SwapChainID swap_chain_create(RenderingContextDriver::SurfaceID p_surface) override final;
@@ -473,6 +489,7 @@ private:
 		VkImage swap_chain_image = VK_NULL_HANDLE;
 		VkImageSubresourceRange swap_chain_image_subresource_range = {};
 		bool swap_chain_acquired = false;
+		bool swap_chain_reused = false;
 	};
 
 public:

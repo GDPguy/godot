@@ -5383,13 +5383,18 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), ERR_CANT_CREATE, "A swap chain was not created for the screen.");
 
 	FrameGenerationPresent *present = FrameGenerationPresent::current;
-	const bool generated = present && present->generated && present->surface == context->surface_get_from_window(p_screen);
+	const bool tracked = present && present->surface == context->surface_get_from_window(p_screen);
+	const bool generated = tracked && present->generated;
+	if (unlikely(tracked)) {
+		present->separate_queue = main_queue != present_queue;
+	}
 	if (unlikely(generated)) {
-		if (main_queue != present_queue) {
-			present->separate_queue = true;
+		if (present->separate_queue) {
+			present->drop_reason = "separate_present_queue";
 			return ERR_UNAVAILABLE;
 		}
-		if (!frames[frame].swap_chains_to_present.is_empty()) {
+		if (screen_swap_chains.size() != 1 || !frames[frame].swap_chains_to_present.is_empty()) {
+			present->drop_reason = "multiple_swapchains";
 			return ERR_BUSY;
 		}
 	}
@@ -5414,6 +5419,7 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 		if (present && present->surface == context->surface_get_from_window(p_screen)) {
 			present->recreate = true;
 			if (generated) {
+				present->drop_reason = "swapchain_recreation";
 				return ERR_BUSY;
 			}
 		}
@@ -7898,10 +7904,22 @@ void RenderingDevice::swap_buffers(bool p_present) {
 
 	GodotProfileZoneGrouped(_profile_zone, "_begin_frame");
 	_begin_frame(true);
-	FrameGenerationPresent *present = FrameGenerationPresent::current;
-	if (unlikely(present && present->generated)) {
-		FrameGenerationPresent::timestamp_result_slot = frame;
-	}
+}
+
+void RenderingDevice::present_intermediate() {
+	ERR_RENDER_THREAD_GUARD();
+	// Submit everything recorded so far and present it, then keep recording the same frame on the
+	// second command buffer. Unlike swap_buffers this neither advances nor waits for a frame slot,
+	// so an extra present per frame does not reduce the frames in flight.
+	_end_frame();
+	const bool can_present = !frames[frame].swap_chains_to_present.is_empty() && main_queue == present_queue;
+	execute_chained_cmds(can_present, frames[frame].intermediate_fence, RDD::SemaphoreID());
+	frames[frame].intermediate_fence_signaled = true;
+	frames[frame].swap_chains_to_present.clear();
+
+	SWAP(frames[frame].command_buffer, frames[frame].intermediate_command_buffer);
+	driver->command_buffer_begin(frames[frame].command_buffer);
+	draw_graph.begin();
 }
 
 void RenderingDevice::submit() {
@@ -8073,6 +8091,9 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	// Before writing to this frame, wait for it to be finished.
 	_stall_for_frame(frame);
 
+	frames[frame].command_buffer_pool.buffers_used = 0;
+	frames[frame].command_buffer_pool_submitted = 0;
+
 	if (command_pool_reset_enabled) {
 		GodotProfileZoneGrouped(_profile_zone, "driver->command_pool_reset");
 		bool reset = driver->command_pool_reset(frames[frame].command_pool);
@@ -8155,12 +8176,12 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 	// Execute command buffers and use semaphores to wait on the execution of the previous one.
 	// Normally there's only one command buffer, but driver workarounds can force situations where
 	// there'll be more.
-	uint32_t command_buffer_count = 1;
 	RDG::CommandBufferPool &buffer_pool = frames[frame].command_buffer_pool;
-	if (buffer_pool.buffers_used > 0) {
-		command_buffer_count += buffer_pool.buffers_used;
-		buffer_pool.buffers_used = 0;
-	}
+	// After an intermediate present, only the pool buffers recorded since then are new; the
+	// submitted ones stay untouched until the frame slot is reused.
+	const uint32_t pool_base = frames[frame].command_buffer_pool_submitted;
+	const uint32_t command_buffer_count = 1 + buffer_pool.buffers_used - pool_base;
+	frames[frame].command_buffer_pool_submitted = buffer_pool.buffers_used;
 
 	thread_local LocalVector<RDD::SwapChainID> swap_chains;
 	swap_chains.clear();
@@ -8176,7 +8197,7 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 		RDD::SemaphoreID signal_semaphore;
 		RDD::FenceID signal_fence;
 		if (i > 0) {
-			command_buffer = buffer_pool.buffers[i - 1];
+			command_buffer = buffer_pool.buffers[pool_base + i - 1];
 		} else {
 			command_buffer = frames[frame].command_buffer;
 		}
@@ -8191,7 +8212,7 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 				swap_chains = frames[frame].swap_chains_to_present;
 			}
 		} else {
-			signal_semaphore = buffer_pool.semaphores[i];
+			signal_semaphore = buffer_pool.semaphores[pool_base + i];
 			// Semaphores always need to be signaled if it's not the last command buffer.
 		}
 
@@ -8236,6 +8257,12 @@ void RenderingDevice::_execute_frame(bool p_present) {
 
 void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 	thread_local PackedByteArray packed_byte_array;
+
+	if (frames[p_frame].intermediate_fence_signaled) {
+		// Submitted before the frame's own fence, so already complete when that one is; this resets it.
+		driver->fence_wait(frames[p_frame].intermediate_fence);
+		frames[p_frame].intermediate_fence_signaled = false;
+	}
 
 	if (frames[p_frame].fence_signaled) {
 		GodotProfileZoneGroupedFirst(_profile_zone, "driver->fence_wait");
@@ -8492,6 +8519,13 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			break;
 		}
 		frames[i].fence_signaled = false;
+		frames[i].intermediate_command_buffer = driver->command_buffer_create(frames[i].command_pool);
+		frames[i].intermediate_fence = driver->fence_create();
+		if (!frames[i].intermediate_command_buffer || !frames[i].intermediate_fence) {
+			frame_failed = true;
+			break;
+		}
+		frames[i].intermediate_fence_signaled = false;
 
 		// Create query pool.
 		frames[i].timestamp_pool = driver->timestamp_query_pool_create(max_timestamp_query_elements);
@@ -8527,6 +8561,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			}
 			if (frames[i].fence) {
 				driver->fence_free(frames[i].fence);
+			}
+			if (frames[i].intermediate_fence) {
+				driver->fence_free(frames[i].intermediate_fence);
 			}
 			if (frames[i].timestamp_pool) {
 				driver->timestamp_query_pool_free(frames[i].timestamp_pool);
@@ -8852,34 +8889,29 @@ uint64_t RenderingDevice::get_device_allocs_by_object_type(uint32_t type) const 
 
 uint32_t RenderingDevice::get_captured_timestamps_count() const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
-	return frames[result_slot].timestamp_result_count;
+	return frames[frame].timestamp_result_count;
 }
 
 uint64_t RenderingDevice::get_captured_timestamps_frame() const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
-	return frames[result_slot].index;
+	return frames[frame].index;
 }
 
 uint64_t RenderingDevice::get_captured_timestamp_gpu_time(uint32_t p_index) const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
-	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[result_slot].timestamp_result_count, 0);
-	return driver->timestamp_query_result_to_time(frames[result_slot].timestamp_result_values[p_index]);
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[frame].timestamp_result_count, 0);
+	return driver->timestamp_query_result_to_time(frames[frame].timestamp_result_values[p_index]);
 }
 
 uint64_t RenderingDevice::get_captured_timestamp_cpu_time(uint32_t p_index) const {
 	ERR_RENDER_THREAD_GUARD_V(0);
-	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
-	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[result_slot].timestamp_result_count, 0);
-	return frames[result_slot].timestamp_cpu_result_values[p_index];
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[frame].timestamp_result_count, 0);
+	return frames[frame].timestamp_cpu_result_values[p_index];
 }
 
 String RenderingDevice::get_captured_timestamp_name(uint32_t p_index) const {
-	const uint32_t result_slot = FrameGenerationPresent::get_timestamp_result_slot(frame, frames[frame].timestamp_result_count > 0);
-	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[result_slot].timestamp_result_count, String());
-	return frames[result_slot].timestamp_result_names[p_index];
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, frames[frame].timestamp_result_count, String());
+	return frames[frame].timestamp_result_names[p_index];
 }
 
 uint64_t RenderingDevice::limit_get(Limit p_limit) const {
@@ -8964,6 +8996,7 @@ void RenderingDevice::finalize() {
 		driver->timestamp_query_pool_free(frames[i].timestamp_pool);
 		driver->semaphore_free(frames[i].semaphore);
 		driver->fence_free(frames[i].fence);
+		driver->fence_free(frames[i].intermediate_fence);
 
 		RDG::CommandBufferPool &buffer_pool = frames[i].command_buffer_pool;
 		for (uint32_t j = 0; j < buffer_pool.buffers.size(); j++) {

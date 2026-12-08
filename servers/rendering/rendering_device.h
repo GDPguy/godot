@@ -1814,6 +1814,15 @@ private:
 		RDD::FenceID fence;
 		bool fence_signaled = false;
 
+		// An intermediate present (frame generation) submits the frame's work so far and continues
+		// recording on the second command buffer, in the same frame slot. Its fence signals that
+		// submission; the frame's fence above covers both, in queue submission order.
+		RDD::CommandBufferID intermediate_command_buffer;
+		RDD::FenceID intermediate_fence;
+		bool intermediate_fence_signaled = false;
+		// Pool command buffers already submitted by an intermediate present in this frame.
+		uint32_t command_buffer_pool_submitted = 0;
+
 		// Semaphores the frame must wait on before executing the command buffer.
 		LocalVector<RDD::SemaphoreID> semaphores_to_wait_on;
 
@@ -1919,6 +1928,7 @@ public:
 	uint64_t limit_get(Limit p_limit) const;
 
 	void swap_buffers(bool p_present);
+	void present_intermediate();
 
 	uint32_t get_frame_delay() const;
 

@@ -4,7 +4,8 @@
 		Controls intermediate frame presentation for a 3D viewport.
 	</brief_description>
 	<description>
-		Frame generation can present one intermediate image between consecutive real frames on Vulkan Forward+ with FIFO presentation. The target is a mono 3D viewport attached to the main window with a single screen blit. Frame generation leaves VSync and the frame-rate limit under application control.
+		Frame generation can present one intermediate image between consecutive real frames on Vulkan Forward+. It supports FIFO, FIFO relaxed, immediate, and mailbox presentation on a combined graphics and present queue. The target is a mono 3D viewport attached to the main window with a single screen blit. Frame generation leaves VSync and the frame-rate limit under application control.
+		Presentation targets are estimated from recent real-frame cadence. A real present can be deferred to make room for its intermediate frame. The engine drops intermediate frames when they miss their deadlines or compete with real frames for swapchain images. FIFO modes are limited by the available refreshes, and mailbox can replace an accepted request before it is displayed.
 		Configuration changes apply at the start of a real render frame. They can also be requested from backend callbacks. Generated presents leave the simulation, camera jitter, and temporal scene history on the real-frame timeline.
 	</description>
 	<tutorials>
@@ -13,7 +14,10 @@
 		<method name="get_stats" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Returns a snapshot of capability ([code]supported[/code]), [code]fallback_reason[/code], and the requested [enum DisplayServer.VSyncMode] ([code]present_mode[/code], or [code]-1[/code] when unknown). [code]real_frames[/code] counts captured real renders. [code]real_accepted[/code], [code]generated_submitted[/code], [code]generated_accepted[/code], and [code]generated_dropped[/code] are cumulative while the singleton exists. [code]queue_depth[/code] counts candidates waiting for submission inside the engine. Submission and acceptance describe Vulkan presentation requests. Display timing is unavailable.
+				Returns [code]supported[/code], [code]fallback_reason[/code], and the effective and requested [enum DisplayServer.VSyncMode] in [code]present_mode[/code] and [code]requested_present_mode[/code]. The mode is [code]-1[/code] when unknown.
+				[code]real_frames[/code] counts captured real renders. [code]real_accepted[/code] and [code]generated_accepted[/code] count successful Vulkan present requests. [code]generated_submitted[/code] counts intermediate GPU submissions, and [code]generated_dropped[/code] and [code]drops_by_reason[/code] count intermediate drops. These counters are cumulative. [code]queue_depth[/code] counts submitted slots pending presentation, and [code]candidate_depth[/code] counts intermediate images awaiting submission.
+				[code]real_slot[/code] and [code]generated_slot[/code] report the real frame ID, target, and present call time for the latest completed slot of each kind. Times are in engine monotonic microseconds. A zero call time means there was no present call.
+				[code]present_intervals[/code] reports median, p95, and p99 intervals in microseconds from recent samples. Its [code]source[/code] is [code]present_timing[/code] for Vulkan presentation timing feedback, [code]present_wait[/code] for approximate CPU observations of Vulkan present completion, or [code]cpu_present_call[/code] for CPU present call times. Vulkan timing feedback identifies its [code]stage[/code] when available. Recent [code]observations[/code] include the present ID, real frame ID, frame kind, and timestamp in the source's microsecond time domain. Both interval dictionaries include [code]generated_to_real[/code] and [code]real_to_generated[/code] for adjacent intermediate and real frames. When the refresh duration is known, presentation feedback includes a [code]vblank_histogram[/code] for each leg. Intervals farther than one quarter of a refresh from a positive whole number of refreshes count as [code]off_grid[/code]. The [code]present_wait_intervals[/code] dictionary includes wait observations when available. [code]present_call_intervals[/code] always uses CPU present call timestamps.
 			</description>
 		</method>
 		<method name="reset_history">

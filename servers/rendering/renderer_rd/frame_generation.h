@@ -35,6 +35,7 @@
 #include "core/object/gdvirtual.gen.h"
 #include "core/object/ref_counted.h"
 #include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/safe_refcount.h"
 #include "core/variant/dictionary.h"
 #include "servers/display/display_server_enums.h"
@@ -42,6 +43,7 @@
 
 #include <atomic>
 
+class Array;
 struct FrameGenerationPresent;
 
 class FrameGenerationBackend : public RefCounted {
@@ -90,15 +92,61 @@ private:
 		StringName fallback_reason;
 		int present_mode = -1;
 		uint64_t real_frames = 0;
-		uint64_t real_accepted = 0;
-		uint64_t generated_submitted = 0;
-		uint64_t generated_accepted = 0;
-		uint64_t generated_dropped = 0;
+		int requested_present_mode = -1;
+		uint64_t refresh_usec = 0;
 	};
 
 	mutable Mutex mutex;
 	Configuration requested;
 	Stats published;
+	struct PresentSlot {
+		uint64_t frame_id = 0;
+		uint64_t target_usec = 0;
+		uint64_t call_usec = 0;
+		const char *drop_reason = nullptr;
+	};
+	struct PresentIntervals {
+		static constexpr uint32_t CAPACITY = 240;
+		enum Transition : uint8_t {
+			ANY,
+			GENERATED_TO_REAL,
+			REAL_TO_GENERATED,
+		};
+		uint64_t previous_usec = 0;
+		uint64_t previous_frame_id = 0;
+		bool previous_generated = false;
+		uint64_t values[CAPACITY] = {};
+		Transition transitions[CAPACITY] = {};
+		uint32_t count = 0;
+		uint32_t next = 0;
+
+		static constexpr uint32_t OBSERVATION_CAPACITY = 16;
+		struct Observation {
+			uint64_t timestamp_usec = 0;
+			uint64_t frame_id = 0;
+			uint64_t present_id = 0;
+			bool generated = false;
+		};
+		Observation observations[OBSERVATION_CAPACITY];
+		uint32_t observation_count = 0;
+		uint32_t next_observation = 0;
+
+		void add(uint64_t p_usec, uint64_t p_frame_id, bool p_generated, uint64_t p_present_id = 0);
+		Dictionary percentiles(Transition p_transition = ANY, uint64_t p_refresh_usec = 0) const;
+		Array recent_observations() const;
+	};
+	PresentSlot last_present[2];
+	PresentIntervals cpu_intervals;
+	PresentIntervals wait_intervals;
+	PresentIntervals display_intervals;
+	const char *display_timing_stage = nullptr;
+	HashMap<StringName, uint64_t> drop_counts;
+	uint64_t real_accepted = 0;
+	uint64_t generated_submitted = 0;
+	uint64_t generated_accepted = 0;
+	uint64_t generated_dropped = 0;
+	uint32_t present_queue_depth = 0;
+	SafeFlag present_failed;
 	std::atomic<bool> configuration_dirty{ false };
 	SafeNumeric<uint32_t> queue_depth{ 0 };
 	bool stopped = false;
@@ -111,7 +159,10 @@ private:
 	uint64_t time_usec = 0;
 	uint64_t last_time_usec = 0;
 	uint64_t last_interval_usec = 0;
-	uint64_t deadline_usec = 0;
+	uint64_t interval_usec = 0;
+	uint64_t refresh_usec = 0;
+	uint64_t next_refresh_query_usec = 0;
+	double refresh_budget = 0.0;
 	uint64_t last_real_id = 0;
 
 	RID selected_target;
@@ -170,11 +221,21 @@ public:
 	void reject_canvas_background(RID p_target);
 	void finish_viewport(RID p_target);
 	RID take_candidate(DisplayServerEnums::WindowID p_window, RID p_target, int p_blit_count);
+	uint64_t get_real_frame_id() const { return real_frame_id; }
+	void configure_present(FrameGenerationPresent &r_present);
 	void generated_presented(const FrameGenerationPresent &p_present);
 	bool tracks_real_blit(RID p_target) const { return rendered && selected_target == p_target; }
-	void mark_real_blit(bool p_drawn, bool p_recreated);
+	void mark_real_blit(bool p_drawn, const FrameGenerationPresent &p_present);
 	bool should_track_real_present() const { return active.enabled && real_blit; }
-	void finish_frame(bool p_real_accepted);
+	void finish_frame(const FrameGenerationPresent *p_present = nullptr);
+
+	void record_present(bool p_generated, uint64_t p_frame_id, uint64_t p_target_usec, uint64_t p_call_usec, bool p_accepted, const char *p_drop_reason = nullptr);
+	void record_generated_submission();
+	void record_present_wait(uint64_t p_usec, uint64_t p_frame_id, bool p_generated, uint64_t p_present_id);
+	void record_present_timing(uint64_t p_usec, uint64_t p_frame_id, bool p_generated, uint64_t p_present_id, const char *p_stage = "actual_present");
+	void set_present_queue_depth(uint32_t p_depth);
+	void reset_present_intervals();
+	void reset_present_feedback(bool p_display_timing);
 };
 
 VARIANT_ENUM_CAST(FrameGeneration::Mode);

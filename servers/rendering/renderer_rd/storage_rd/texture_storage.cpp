@@ -4304,7 +4304,7 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 			rd_color_attachment_format.texture_type = RD::TEXTURE_TYPE_2D;
 		}
 		rd_color_attachment_format.samples = RD::TEXTURE_SAMPLES_1;
-		rd_color_attachment_format.usage_bits = render_target_get_color_usage_bits(false);
+		rd_color_attachment_format.usage_bits = render_target_get_color_usage_bits(false) | rt->additional_color_usage;
 		rd_color_attachment_format.shareable_formats.push_back(rt->color_format);
 		rd_color_attachment_format.shareable_formats.push_back(rt->color_format_srgb);
 		if (rt->msaa != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -4417,7 +4417,12 @@ void TextureStorage::_create_render_target_backbuffer(RenderTarget *rt) {
 }
 
 RID TextureStorage::render_target_create() {
+	return render_target_create(0);
+}
+
+RID TextureStorage::render_target_create(uint32_t p_additional_color_usage) {
 	RenderTarget render_target;
+	render_target.additional_color_usage = p_additional_color_usage;
 
 	render_target.was_used = false;
 	render_target.clear_requested = false;

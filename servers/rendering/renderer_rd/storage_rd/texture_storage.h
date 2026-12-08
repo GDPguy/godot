@@ -402,6 +402,7 @@ private:
 		Size2i size;
 		uint32_t view_count;
 		RID color;
+		uint32_t additional_color_usage = 0;
 		Vector<RID> color_slices;
 		RID color_multisample; // Needed when 2D MSAA is enabled.
 
@@ -848,6 +849,7 @@ public:
 	bool owns_render_target(RID p_rid) const { return render_target_owner.owns(p_rid); }
 
 	virtual RID render_target_create() override;
+	RID render_target_create(uint32_t p_additional_color_usage);
 	virtual void render_target_free(RID p_rid) override;
 
 	virtual void render_target_set_position(RID p_render_target, int p_x, int p_y) override;

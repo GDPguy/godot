@@ -41,10 +41,13 @@ struct FrameGenerationPresent {
 	};
 
 	static thread_local FrameGenerationPresent *current;
-	static thread_local int timestamp_result_slot;
-
-	static uint32_t get_timestamp_result_slot(uint32_t p_current_slot, bool p_has_results) {
-		return p_has_results || timestamp_result_slot < 0 ? p_current_slot : uint32_t(timestamp_result_slot);
+	// The render thread owns the registration and drains it before changing configuration.
+	static thread_local void *presenter;
+	static thread_local void (*stop_presenter)(void *);
+	static void stop() {
+		if (presenter) {
+			stop_presenter(presenter);
+		}
 	}
 
 	FrameGenerationPresent *previous;
@@ -53,6 +56,13 @@ struct FrameGenerationPresent {
 	bool recreate = false;
 	bool separate_queue = false;
 	Result result = UNAVAILABLE;
+	uint64_t frame_id = 0;
+	uint64_t target_usec = 0;
+	uint64_t interval_usec = 0;
+	uint64_t refresh_usec = 0;
+	uint64_t call_usec = 0;
+	int present_mode = -1;
+	const char *drop_reason = "swapchain_image_unavailable";
 
 	FrameGenerationPresent(uint64_t p_surface, bool p_generated) :
 			previous(current), surface(p_surface), generated(p_generated) {

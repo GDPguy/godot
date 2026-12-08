@@ -32,12 +32,18 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/os/condition_variable.h"
 #include "core/os/os.h"
+#include "core/os/thread.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/vulkan/vulkan_hooks.h"
+#include "servers/rendering/renderer_rd/frame_generation.h"
 #include "servers/rendering/renderer_rd/frame_generation_wsi.h"
 
 #include <thirdparty/misc/smolv.h>
+
+#include <algorithm>
+#include <chrono>
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 #include "platform/android/java_godot_wrapper.h"
@@ -564,6 +570,12 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	enabled_device_extension_names.clear();
 
 	_register_requested_device_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME, true);
+	_register_requested_device_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_EXT_PRESENT_TIMING_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_PRESENT_ID_2_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_MULTIVIEW_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME, false);
@@ -1331,13 +1343,59 @@ Error RenderingDeviceDriverVulkan::_add_queue_create_info(LocalVector<VkDeviceQu
 }
 
 Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDeviceQueueCreateInfo> &p_queue_create_info) {
+	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+	VkPhysicalDevicePresentIdFeaturesKHR present_id_features = {};
+	VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features = {};
+	const bool query_present_wait = functions.GetPhysicalDeviceFeatures2 &&
+			enabled_device_extension_names.has(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+			enabled_device_extension_names.has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+	if (query_present_wait) {
+		present_id_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+		present_id_features.pNext = &present_wait_features;
+		present_wait_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+		VkPhysicalDeviceFeatures2 features = {};
+		features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		features.pNext = &present_id_features;
+		functions.GetPhysicalDeviceFeatures2(physical_device, &features);
+	}
+	const bool enable_present_wait = present_id_features.presentId && present_wait_features.presentWait;
+	if (!enable_present_wait) {
+		enabled_device_extension_names.erase(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+		enabled_device_extension_names.erase(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+	}
+	VkPhysicalDevicePresentId2FeaturesKHR present_id2_features = {};
+	VkPhysicalDevicePresentTimingFeaturesEXT present_timing_features = {};
+	if (functions.GetPhysicalDeviceFeatures2 && functions.GetPhysicalDeviceSurfaceCapabilities2KHR &&
+			enabled_device_extension_names.has(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) &&
+			enabled_device_extension_names.has(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+			enabled_device_extension_names.has(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+		present_id2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+		present_id2_features.pNext = &present_timing_features;
+		present_timing_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
+		VkPhysicalDeviceFeatures2 features = {};
+		features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		features.pNext = &present_id2_features;
+		functions.GetPhysicalDeviceFeatures2(physical_device, &features);
+	}
+	const bool enable_present_timing = present_id2_features.presentId2 && present_timing_features.presentTiming;
+	if (!enable_present_timing) {
+		enabled_device_extension_names.erase(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+		enabled_device_extension_names.erase(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+		enabled_device_extension_names.erase(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+	}
 	TightLocalVector<const char *> enabled_extension_names;
 	enabled_extension_names.reserve(enabled_device_extension_names.size());
 	for (const CharString &extension_name : enabled_device_extension_names) {
 		enabled_extension_names.push_back(extension_name.ptr());
 	}
 
-	void *create_info_next = nullptr;
+	void *create_info_next = enable_present_wait ? &present_id_features : nullptr;
+	if (enable_present_timing) {
+		present_timing_features.presentAtAbsoluteTime = VK_FALSE;
+		present_timing_features.presentAtRelativeTime = VK_FALSE;
+		present_timing_features.pNext = create_info_next;
+		create_info_next = &present_id2_features;
+	}
 	VkPhysicalDeviceShaderFloat16Int8FeaturesKHR shader_features = {};
 	shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
 	shader_features.pNext = create_info_next;
@@ -1507,13 +1565,24 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
-	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (functions.GetDeviceProcAddr != nullptr) {
 		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
 		device_functions.DestroySwapchainKHR = PFN_vkDestroySwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroySwapchainKHR"));
 		device_functions.GetSwapchainImagesKHR = PFN_vkGetSwapchainImagesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetSwapchainImagesKHR"));
 		device_functions.AcquireNextImageKHR = PFN_vkAcquireNextImageKHR(functions.GetDeviceProcAddr(vk_device, "vkAcquireNextImageKHR"));
 		device_functions.QueuePresentKHR = PFN_vkQueuePresentKHR(functions.GetDeviceProcAddr(vk_device, "vkQueuePresentKHR"));
+		if (enable_present_wait) {
+			device_functions.WaitForPresentKHR = PFN_vkWaitForPresentKHR(functions.GetDeviceProcAddr(vk_device, "vkWaitForPresentKHR"));
+		}
+		if (enabled_device_extension_names.has(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+			device_functions.GetPastPresentationTimingGOOGLE = PFN_vkGetPastPresentationTimingGOOGLE(functions.GetDeviceProcAddr(vk_device, "vkGetPastPresentationTimingGOOGLE"));
+		}
+
+		if (enable_present_timing) {
+			device_functions.SetSwapchainPresentTimingQueueSizeEXT = PFN_vkSetSwapchainPresentTimingQueueSizeEXT(functions.GetDeviceProcAddr(vk_device, "vkSetSwapchainPresentTimingQueueSizeEXT"));
+			device_functions.GetSwapchainTimeDomainPropertiesEXT = PFN_vkGetSwapchainTimeDomainPropertiesEXT(functions.GetDeviceProcAddr(vk_device, "vkGetSwapchainTimeDomainPropertiesEXT"));
+			device_functions.GetPastPresentationTimingEXT = PFN_vkGetPastPresentationTimingEXT(functions.GetDeviceProcAddr(vk_device, "vkGetPastPresentationTimingEXT"));
+		}
 
 		if (enabled_device_extension_names.has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
 			device_functions.CreateRenderPass2KHR = PFN_vkCreateRenderPass2KHR(functions.GetDeviceProcAddr(vk_device, "vkCreateRenderPass2KHR"));
@@ -3035,6 +3104,550 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 /**** FENCES ****/
 /****************/
 
+struct RenderingDeviceDriverVulkan::FramePresenter {
+	struct Slot {
+		uint32_t image = UINT32_MAX;
+		uint64_t frame_id = 0;
+		uint64_t target_usec = 0;
+		uint64_t deadline_usec = 0;
+		uint64_t real_target_usec = 0;
+		uint64_t submitted_usec = 0;
+		bool fifo_next_refresh = false;
+		Fence *fence = nullptr;
+		VkSemaphore semaphore = VK_NULL_HANDLE;
+
+		explicit operator bool() const { return image != UINT32_MAX; }
+	};
+
+	RenderingDeviceDriverVulkan &driver;
+	SwapChain &swap_chain;
+	Queue &queue;
+	FrameGeneration &stats;
+	BinaryMutex mutex;
+#ifdef THREADS_ENABLED
+	THREADING_NAMESPACE::condition_variable wake;
+#else
+	ConditionVariable wake;
+#endif
+#ifdef THREADS_ENABLED
+	// Signaled whenever a slot is presented or dropped; the render thread waits on it for backpressure.
+	THREADING_NAMESPACE::condition_variable progressed;
+#endif
+	Thread thread;
+	Thread feedback_thread;
+	ConditionVariable feedback_wake;
+	Slot generated;
+	Slot real;
+	uint64_t pair_frame_id = 0;
+	uint64_t pair_real_target_usec = 0;
+	uint64_t gpu_ready_lag_usec = 0;
+	uint64_t fifo_refresh_usec = 0;
+	uint64_t fifo_phase_usec = 0;
+	uint32_t fifo_phase_samples = 0;
+	bool gpu_lag_known = false;
+	bool stopping = false;
+	bool invalidated = false;
+	static constexpr uint32_t TIMING_QUEUE_SIZE = 16;
+	bool use_display_timing = false;
+	bool use_stage_timing = false;
+	uint64_t time_domain = 0;
+	uint64_t reported_time_domain = 0;
+	bool reported_time_domain_valid = false;
+	bool use_present_wait = false;
+	uint64_t feedback_until_usec = 0;
+	uint64_t next_feedback_usec = 0;
+	struct PresentFeedback {
+		uint64_t id = 0;
+		uint64_t call_usec = 0;
+		uint64_t frame_id = 0;
+		bool generated = false;
+	};
+	PresentFeedback display_feedback[32];
+	LocalVector<PresentFeedback> pending_feedback;
+
+	FramePresenter(RenderingDeviceDriverVulkan &p_driver, SwapChain &p_swap_chain, Queue &p_queue, FrameGeneration &p_stats) :
+			driver(p_driver), swap_chain(p_swap_chain), queue(p_queue), stats(p_stats) {
+		// FIFO preserves every accepted request, including the IDs used for wait observations.
+		if (swap_chain.present_mode == VK_PRESENT_MODE_FIFO_KHR) {
+			use_stage_timing = swap_chain.timing_stage && initialize_stage_timing();
+			use_display_timing = !use_stage_timing && driver.device_functions.GetPastPresentationTimingGOOGLE;
+			use_present_wait = driver.device_functions.WaitForPresentKHR != nullptr;
+		}
+	}
+
+	bool initialize_stage_timing() {
+		VkSwapchainTimeDomainPropertiesEXT properties = {};
+		properties.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT;
+		if (driver.device_functions.GetSwapchainTimeDomainPropertiesEXT(driver.vk_device, swap_chain.vk_swapchain, &properties, nullptr) != VK_SUCCESS ||
+				properties.timeDomainCount == 0) {
+			return false;
+		}
+		TightLocalVector<uint64_t> ids;
+		TightLocalVector<VkTimeDomainKHR> domains;
+		ids.resize(properties.timeDomainCount);
+		domains.resize(properties.timeDomainCount);
+		properties.pTimeDomainIds = ids.ptr();
+		properties.pTimeDomains = domains.ptr();
+		if (driver.device_functions.GetSwapchainTimeDomainPropertiesEXT(driver.vk_device, swap_chain.vk_swapchain, &properties, nullptr) != VK_SUCCESS ||
+				properties.timeDomainCount == 0) {
+			return false;
+		}
+		time_domain = ids[0];
+		for (uint32_t i = 0; i < properties.timeDomainCount; i++) {
+			if (domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) {
+				time_domain = ids[i];
+				break;
+			}
+		}
+		return driver.device_functions.SetSwapchainPresentTimingQueueSizeEXT(driver.vk_device, swap_chain.vk_swapchain, TIMING_QUEUE_SIZE) == VK_SUCCESS;
+	}
+
+	void update_depth() {
+		stats.set_present_queue_depth(uint32_t(bool(generated)) + uint32_t(bool(real)));
+	}
+
+	void drop_generated(const char *p_reason) {
+		if (generated) {
+			DEV_ASSERT(swap_chain.recycled_image == UINT32_MAX);
+			swap_chain.recycled_image = generated.image;
+			stats.record_present(true, generated.frame_id, generated.target_usec, 0, false, p_reason);
+			generated = Slot();
+			pair_frame_id = 0;
+			update_depth();
+			notify_progress();
+		}
+	}
+
+	void observe_fifo_phase(uint64_t p_usec) {
+		if (!fifo_refresh_usec) {
+			return;
+		}
+
+		const uint64_t periods = fifo_phase_usec && p_usec > fifo_phase_usec ? (p_usec - fifo_phase_usec + fifo_refresh_usec / 2) / fifo_refresh_usec : 0;
+		const uint64_t predicted = fifo_phase_usec + periods * fifo_refresh_usec;
+		const int64_t error = int64_t(p_usec) - int64_t(predicted);
+		if (periods == 0 || (MAX(p_usec, predicted) - MIN(p_usec, predicted)) > fifo_refresh_usec / 6) {
+			fifo_phase_usec = p_usec;
+			fifo_phase_samples = 1;
+		} else {
+			fifo_phase_usec = uint64_t(int64_t(predicted) + error / 4);
+			fifo_phase_samples = MIN(fifo_phase_samples + 1, 4u);
+		}
+	}
+
+	uint64_t next_fifo_real_call(uint64_t p_generated_call_usec) const {
+		if (fifo_phase_samples < 4) {
+			return p_generated_call_usec + fifo_refresh_usec;
+		}
+
+		// Predict the intermediate's latch and queue B after that latch, for the following refresh.
+		const uint64_t earliest_latch = p_generated_call_usec + fifo_refresh_usec / 8;
+		const uint64_t periods = earliest_latch > fifo_phase_usec ? (earliest_latch - fifo_phase_usec + fifo_refresh_usec - 1) / fifo_refresh_usec : 0;
+		const uint64_t generated_latch = fifo_phase_usec + periods * fifo_refresh_usec;
+		return generated_latch + fifo_refresh_usec / 8;
+	}
+
+	void enqueue_generated(Slot p_slot, uint64_t p_interval_usec, uint64_t p_refresh_usec) {
+		DEV_ASSERT(!generated);
+		const uint64_t half_interval = p_interval_usec / 2;
+		// Leave room for an initial GPU submission before the first fence sample. When GPU-bound the
+		// submission waits behind the previous frame's work, so the learned lag can exceed an interval.
+		const uint64_t predicted_lag = gpu_lag_known ? MIN(gpu_ready_lag_usec, p_interval_usec * 2) : half_interval;
+		p_slot.submitted_usec = OS::get_singleton()->get_ticks_usec();
+		p_slot.target_usec = p_slot.submitted_usec + predicted_lag;
+		p_slot.real_target_usec = p_slot.target_usec + half_interval;
+		// Allow GPU jitter while leaving room before the scheduled real present.
+		const uint64_t spacing = p_refresh_usec ? MIN(half_interval, p_refresh_usec) : half_interval;
+		p_slot.deadline_usec = p_slot.real_target_usec - spacing / 2;
+		if (p_refresh_usec != fifo_refresh_usec) {
+			fifo_refresh_usec = p_refresh_usec;
+			fifo_phase_usec = 0;
+			fifo_phase_samples = 0;
+		}
+		p_slot.fifo_next_refresh = swap_chain.present_mode == VK_PRESENT_MODE_FIFO_KHR && p_refresh_usec &&
+				half_interval >= p_refresh_usec * 96 / 100 && half_interval <= p_refresh_usec * 104 / 100;
+		generated = p_slot;
+		update_depth();
+		wake.notify_one();
+	}
+
+	void observe_gpu_ready(uint64_t p_now) {
+		const uint64_t lag = p_now - generated.submitted_usec;
+		// Follow increases immediately. Average smaller measurements to absorb short stalls and polling jitter.
+		gpu_ready_lag_usec = gpu_lag_known ? MAX(lag, (gpu_ready_lag_usec * 7 + lag) / 8) : lag;
+		gpu_lag_known = true;
+		generated.fence = nullptr;
+	}
+
+	void collect_stage_timing() {
+		VkPastPresentationTimingInfoEXT info = {};
+		info.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT;
+		info.swapchain = swap_chain.vk_swapchain;
+
+		VkPresentStageTimeEXT stages[8] = {};
+		VkPastPresentationTimingEXT timings[std_size(stages)] = {};
+		for (uint32_t i = 0; i < std_size(timings); i++) {
+			timings[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+			timings[i].presentStageCount = 1;
+			timings[i].pPresentStages = &stages[i];
+		}
+		VkPastPresentationTimingPropertiesEXT properties = {};
+		properties.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT;
+		properties.presentationTimingCount = std_size(timings);
+		properties.pPresentationTimings = timings;
+		const VkResult result = driver.device_functions.GetPastPresentationTimingEXT(driver.vk_device, &info, &properties);
+		if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+			use_stage_timing = false;
+			use_display_timing = driver.device_functions.GetPastPresentationTimingGOOGLE != nullptr;
+			stats.reset_present_feedback(true);
+			return;
+		}
+		for (uint32_t i = 0; i < properties.presentationTimingCount; i++) {
+			const VkPastPresentationTimingEXT &timing = timings[i];
+			if (timing.reportComplete && swap_chain.pending_timing_queries > 0) {
+				swap_chain.pending_timing_queries--;
+			}
+			const PresentFeedback &feedback = display_feedback[timing.presentId % std_size(display_feedback)];
+			if (feedback.id != timing.presentId || timing.presentStageCount == 0 || stages[i].time == 0 || stages[i].stage != swap_chain.timing_stage) {
+				continue;
+			}
+			if (reported_time_domain_valid && reported_time_domain != timing.timeDomainId) {
+				stats.reset_present_feedback(true);
+			}
+			reported_time_domain = timing.timeDomainId;
+			reported_time_domain_valid = true;
+			const bool visible = swap_chain.timing_stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+			stats.record_present_timing(stages[i].time / 1000, feedback.frame_id, feedback.generated, feedback.id, visible ? "first_pixel_visible" : "first_pixel_out");
+		}
+	}
+
+	void collect_feedback(uint64_t p_now) {
+		if (use_stage_timing && swap_chain.pending_timing_queries > 0) {
+			collect_stage_timing();
+		}
+		if (use_display_timing && p_now < feedback_until_usec) {
+			VkPastPresentationTimingGOOGLE timings[16];
+			uint32_t count = std_size(timings);
+			const VkResult result = driver.device_functions.GetPastPresentationTimingGOOGLE(driver.vk_device, swap_chain.vk_swapchain, &count, timings);
+			if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
+				std::sort(timings, timings + count, [](const VkPastPresentationTimingGOOGLE &p_left, const VkPastPresentationTimingGOOGLE &p_right) {
+					return p_left.actualPresentTime < p_right.actualPresentTime;
+				});
+				for (uint32_t i = 0; i < count; i++) {
+					const VkPastPresentationTimingGOOGLE &timing = timings[i];
+					const PresentFeedback &feedback = display_feedback[timing.presentID % std_size(display_feedback)];
+					if (feedback.id && uint32_t(feedback.id) == timing.presentID && timing.actualPresentTime) {
+						stats.record_present_timing(timing.actualPresentTime / 1000, feedback.frame_id, feedback.generated, feedback.id);
+					}
+				}
+			} else {
+				use_display_timing = false;
+				stats.reset_present_feedback(true);
+			}
+		}
+	}
+
+	static void run_present_wait(void *p_data) {
+		FramePresenter &presenter = *static_cast<FramePresenter *>(p_data);
+		MutexLock lock(presenter.mutex);
+		while (!presenter.stopping) {
+			if (presenter.pending_feedback.is_empty()) {
+				presenter.feedback_wake.wait(lock);
+				continue;
+			}
+
+			const PresentFeedback feedback = presenter.pending_feedback[0];
+			// The vkWaitForPresentKHR Description provides an exception to Host Synchronization
+			// for concurrent acquisition and presentation. Join before swapchain retirement or destruction.
+			// Use short wait slices so shutdown can interrupt feedback even without display progress.
+			constexpr uint64_t wait_slice_nsec = 2'000'000;
+			lock.temp_unlock();
+			const VkResult result = presenter.driver.device_functions.WaitForPresentKHR(presenter.driver.vk_device, presenter.swap_chain.vk_swapchain, feedback.id, wait_slice_nsec);
+			const uint64_t observed_usec = OS::get_singleton()->get_ticks_usec();
+			lock.temp_relock();
+
+			if (presenter.stopping || presenter.pending_feedback.is_empty() || presenter.pending_feedback[0].id != feedback.id) {
+				continue;
+			}
+			if (result == VK_TIMEOUT && observed_usec - feedback.call_usec < 150000) {
+				continue;
+			}
+			if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+				presenter.use_present_wait = false;
+				presenter.pending_feedback.clear();
+				presenter.stats.reset_present_feedback(false);
+				return;
+			}
+
+			presenter.pending_feedback.remove_at(0);
+			presenter.stats.record_present_wait(observed_usec, feedback.frame_id, feedback.generated, feedback.id);
+			presenter.observe_fifo_phase(observed_usec);
+		}
+	}
+
+	void issue(Slot &r_slot, bool p_generated) {
+		if (!r_slot) {
+			return;
+		}
+		VkPresentInfoKHR info = {};
+		info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+		info.waitSemaphoreCount = r_slot.semaphore ? 1 : 0;
+		info.pWaitSemaphores = &r_slot.semaphore;
+		info.swapchainCount = 1;
+		info.pSwapchains = &swap_chain.vk_swapchain;
+		info.pImageIndices = &r_slot.image;
+		const uint64_t present_id = ++swap_chain.present_id;
+		VkPresentIdKHR id = {};
+		if (use_present_wait) {
+			id.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+			id.swapchainCount = 1;
+			id.pPresentIds = &present_id;
+			info.pNext = &id;
+		}
+		VkPresentTimeGOOGLE time = {};
+		VkPresentTimesInfoGOOGLE times = {};
+		if (use_display_timing) {
+			time.presentID = uint32_t(present_id);
+			times.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+			times.swapchainCount = 1;
+			times.pTimes = &time;
+			times.pNext = info.pNext;
+			info.pNext = &times;
+		}
+
+		const bool request_stage_timing = use_stage_timing && swap_chain.pending_timing_queries < TIMING_QUEUE_SIZE;
+		VkPresentId2KHR id2 = {};
+		VkPresentTimingInfoEXT timing_info = {};
+		VkPresentTimingsInfoEXT timing = {};
+		if (request_stage_timing) {
+			id2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+			id2.pNext = info.pNext;
+			id2.swapchainCount = 1;
+			id2.pPresentIds = &present_id;
+			timing_info.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+			timing_info.timeDomainId = time_domain;
+			timing_info.presentStageQueries = swap_chain.timing_stage;
+			timing.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+			timing.pNext = &id2;
+			timing.swapchainCount = 1;
+			timing.pTimingInfos = &timing_info;
+			info.pNext = &timing;
+		}
+
+		queue.submit_mutex.lock();
+		const uint64_t now = OS::get_singleton()->get_ticks_usec();
+		if (p_generated && now >= r_slot.deadline_usec) {
+			queue.submit_mutex.unlock();
+			drop_generated("presentation_deadline");
+			return;
+		}
+		const VkResult result = driver.device_functions.QueuePresentKHR(queue.queue, &info);
+		queue.submit_mutex.unlock();
+
+		const bool accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+		if (!accepted) {
+			invalidated = true;
+			pair_frame_id = 0;
+		} else {
+			if (p_generated) {
+				pair_frame_id = r_slot.frame_id;
+				pair_real_target_usec = r_slot.fifo_next_refresh ? next_fifo_real_call(now) : r_slot.real_target_usec;
+				if (real && real.frame_id == pair_frame_id) {
+					real.target_usec = pair_real_target_usec;
+				}
+			}
+			const PresentFeedback feedback{ present_id, now, r_slot.frame_id, p_generated };
+			if (request_stage_timing) {
+				swap_chain.pending_timing_queries++;
+				display_feedback[present_id % std_size(display_feedback)] = feedback;
+			}
+			if (use_display_timing) {
+				display_feedback[present_id % std_size(display_feedback)] = feedback;
+				feedback_until_usec = now + 100000;
+			}
+			if (use_present_wait) {
+				if (pending_feedback.size() == 8) {
+					pending_feedback.remove_at(0);
+					stats.record_present_wait(0, 0, false, 0);
+				}
+				pending_feedback.push_back(feedback);
+				feedback_wake.notify_one();
+			}
+			wake.notify_one();
+		}
+		if (r_slot.frame_id || p_generated) {
+			stats.record_present(p_generated, r_slot.frame_id, r_slot.target_usec, now, accepted, "present_failed");
+		}
+		r_slot = Slot();
+		update_depth();
+		notify_progress();
+	}
+
+	void notify_progress() {
+#ifdef THREADS_ENABLED
+		progressed.notify_all();
+#endif
+	}
+
+	// Backpressure for the render thread: before acquiring an image for a newer frame, let the older
+	// pair present on schedule instead of dropping the intermediate or rushing the real frame. The
+	// intermediate acquire precedes the newer frame's GPU submission, so it waits only for the older
+	// intermediate; the older real frame stays queued and is presented first at its target. The real
+	// acquire (after the submission) waits for the older real frame, as there is one real slot. Each
+	// wait is bounded by the slot's own deadline or target, which the presenter thread enforces.
+	void wait_for_older_pair(MutexLock<BinaryMutex> &p_lock, uint64_t p_frame_id, bool p_generated) {
+#ifdef THREADS_ENABLED
+		const uint64_t give_up = OS::get_singleton()->get_ticks_usec() + 100000;
+		while (!stopping && !invalidated) {
+			const uint64_t now = OS::get_singleton()->get_ticks_usec();
+			uint64_t until = 0;
+			if (generated && generated.frame_id != p_frame_id) {
+				until = generated.deadline_usec;
+			} else if (!p_generated && real && real.frame_id != p_frame_id && pair_frame_id == real.frame_id) {
+				until = real.target_usec;
+			}
+			if (!until || now >= until || now >= give_up) {
+				return;
+			}
+			progressed.wait_for(p_lock._get_lock(), std::chrono::microseconds(MIN(until, give_up) - now));
+		}
+#endif
+	}
+
+	void before_acquire(uint64_t p_frame_id, bool p_generated = false) {
+		if (generated && generated.frame_id != p_frame_id) {
+			drop_generated("real_frame_priority");
+		}
+		if (real && !(p_generated && pair_frame_id == real.frame_id && real.frame_id != p_frame_id)) {
+			// Advance the older real slot before acquiring another image for the new frame.
+			issue(real, false);
+			pair_frame_id = 0;
+		}
+	}
+
+	void enqueue_real(Slot p_slot) {
+		DEV_ASSERT(!real);
+		if (generated && generated.frame_id == p_slot.frame_id) {
+			p_slot.target_usec = generated.real_target_usec;
+		} else if (pair_frame_id && pair_frame_id == p_slot.frame_id) {
+			p_slot.target_usec = pair_real_target_usec;
+		} else {
+			drop_generated("real_frame_priority");
+			issue(p_slot, false);
+			pair_frame_id = 0;
+			return;
+		}
+		real = p_slot;
+		update_depth();
+		wake.notify_one();
+	}
+
+	static void run(void *p_data) {
+#ifdef THREADS_ENABLED
+		FramePresenter &presenter = *static_cast<FramePresenter *>(p_data);
+		MutexLock lock(presenter.mutex);
+		while (!presenter.stopping) {
+			const uint64_t now = OS::get_singleton()->get_ticks_usec();
+			uint64_t delay = 0;
+			if (presenter.generated && presenter.real && presenter.real.frame_id != presenter.generated.frame_id) {
+				// The older real frame is presented first, at its target; the newer intermediate waits.
+				Slot &slot = presenter.generated;
+				if (slot.fence && vkGetFenceStatus(presenter.driver.vk_device, slot.fence->vk_fence) == VK_SUCCESS) {
+					presenter.observe_gpu_ready(now);
+				}
+				if (presenter.pair_frame_id != presenter.real.frame_id || now >= presenter.real.target_usec || presenter.invalidated) {
+					presenter.issue(presenter.real, false);
+					presenter.pair_frame_id = 0;
+					continue;
+				}
+				delay = presenter.real.target_usec - now;
+				if (slot.fence) {
+					delay = MIN(delay, uint64_t(250));
+				}
+			} else if (presenter.generated) {
+				const Slot &slot = presenter.generated;
+				if (presenter.invalidated) {
+					presenter.drop_generated("swapchain_recreation");
+					continue;
+				}
+				if (slot.fence && vkGetFenceStatus(presenter.driver.vk_device, slot.fence->vk_fence) == VK_SUCCESS) {
+					presenter.observe_gpu_ready(now);
+				}
+				if (now >= slot.deadline_usec) {
+					if (slot.fence) {
+						// The elapsed time is a lower bound when the fence has not completed.
+						presenter.gpu_ready_lag_usec = MAX(presenter.gpu_ready_lag_usec, now - slot.submitted_usec);
+						presenter.gpu_lag_known = true;
+					}
+					presenter.drop_generated(slot.fence ? "gpu_deadline" : "presentation_deadline");
+					continue;
+				}
+				if (now >= slot.target_usec && !slot.fence) {
+					presenter.issue(presenter.generated, true);
+					continue;
+				}
+				delay = slot.fence ? MIN(uint64_t(250), slot.deadline_usec - now) : slot.target_usec - now;
+			} else if (presenter.real) {
+				if (presenter.pair_frame_id != presenter.real.frame_id || now >= presenter.real.target_usec || presenter.invalidated) {
+					presenter.issue(presenter.real, false);
+					presenter.pair_frame_id = 0;
+					continue;
+				}
+				delay = presenter.real.target_usec - now;
+			}
+			const bool poll_timing = (presenter.use_stage_timing && presenter.swap_chain.pending_timing_queries > 0) ||
+					(presenter.use_display_timing && now < presenter.feedback_until_usec);
+			if (!presenter.invalidated && poll_timing) {
+				if (now >= presenter.next_feedback_usec) {
+					presenter.collect_feedback(now);
+					presenter.next_feedback_usec = now + 1000;
+					continue;
+				}
+				const uint64_t feedback_delay = presenter.next_feedback_usec - now;
+				delay = delay ? MIN(delay, feedback_delay) : feedback_delay;
+			}
+			if (delay) {
+				presenter.wake.wait_for(lock._get_lock(), std::chrono::microseconds(delay));
+			} else {
+				presenter.wake.wait(lock._get_lock());
+			}
+		}
+#endif
+	}
+};
+
+void RenderingDeviceDriverVulkan::_stop_frame_presenter() {
+	if (!frame_presenter) {
+		return;
+	}
+	const uint64_t stop_start_usec = OS::get_singleton()->get_ticks_usec();
+	{
+		MutexLock lock(frame_presenter->mutex);
+		frame_presenter->drop_generated("presentation_reset");
+		frame_presenter->issue(frame_presenter->real, false);
+		if (frame_presenter->invalidated) {
+			context_driver->surface_set_needs_resize(frame_presenter->swap_chain.surface, true);
+		}
+		frame_presenter->stopping = true;
+		frame_presenter->wake.notify_one();
+		frame_presenter->feedback_wake.notify_one();
+	}
+	frame_presenter->thread.wait_to_finish();
+	if (frame_presenter->feedback_thread.is_started()) {
+		frame_presenter->feedback_thread.wait_to_finish();
+	}
+	if (FrameGenerationPresent::presenter == this) {
+		FrameGenerationPresent::presenter = nullptr;
+	}
+	memdelete(frame_presenter);
+	frame_presenter = nullptr;
+	print_verbose(vformat("Vulkan: frame presenter stopped in %d us.", OS::get_singleton()->get_ticks_usec() - stop_start_usec));
+}
+
+/*****************/
+/**** FENCES ****/
+/*****************/
+
 RDD::FenceID RenderingDeviceDriverVulkan::fence_create() {
 	VkFence vk_fence = VK_NULL_HANDLE;
 	VkFenceCreateInfo create_info = {};
@@ -3056,6 +3669,14 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", err));
 	}
 
+	if (unlikely(fence->generated_present && frame_presenter)) {
+		MutexLock lock(frame_presenter->mutex);
+		if (frame_presenter->generated.fence == fence) {
+			frame_presenter->observe_gpu_ready(OS::get_singleton()->get_ticks_usec());
+			frame_presenter->wake.notify_one();
+		}
+	}
+	fence->generated_present = false;
 	VkResult err = vkResetFences(vk_device, 1, &fence->vk_fence);
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't reset Vulkan fence (VkResult error %d).", err));
 
@@ -3192,6 +3813,23 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 	Queue &device_queue = queue_families[command_queue->queue_family][command_queue->queue_index];
 	Fence *fence = (Fence *)(p_cmd_fence.id);
 	VkFence vk_fence = (fence != nullptr) ? fence->vk_fence : VK_NULL_HANDLE;
+	FrameGenerationPresent *present = p_swap_chains.size() ? FrameGenerationPresent::current : nullptr;
+	SwapChain *timed_swap_chain = nullptr;
+	if (unlikely(p_swap_chains.size() > 0 && frame_presenter)) {
+		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+			if (swap_chain == &frame_presenter->swap_chain) {
+				if (p_swap_chains.size() == 1 && fence) {
+					timed_swap_chain = swap_chain;
+				} else {
+					MutexLock lock(frame_presenter->mutex);
+					frame_presenter->before_acquire(0);
+				}
+				break;
+			}
+		}
+	}
+	const bool timed_generated = timed_swap_chain && present && present->generated;
 
 	thread_local LocalVector<VkSemaphore> wait_semaphores;
 	thread_local LocalVector<VkPipelineStageFlags> wait_semaphores_stages;
@@ -3243,7 +3881,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			signal_semaphores.push_back(VkSemaphore(p_cmd_semaphores[i].id));
 		}
 
-		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+		for (uint32_t i = 0; i < p_swap_chains.size() && !timed_generated; i++) {
 			const SwapChain *swap_chain = (const SwapChain *)(p_swap_chains[i].id);
 			VkSemaphore semaphore = swap_chain->present_semaphores[swap_chain->image_index];
 			present_semaphores.push_back(semaphore);
@@ -3287,6 +3925,28 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		}
 	}
 
+	if (timed_swap_chain) {
+		FramePresenter &presenter = *frame_presenter;
+		MutexLock lock(presenter.mutex);
+		FramePresenter::Slot slot;
+		slot.image = timed_swap_chain->image_index;
+		timed_swap_chain->image_index = UINT32_MAX;
+		if (present && present->surface == timed_swap_chain->surface) {
+			slot.frame_id = present->frame_id;
+			slot.target_usec = present->target_usec;
+			present->result = FrameGenerationPresent::SUBMITTED;
+		}
+		if (timed_generated) {
+			slot.fence = fence;
+			fence->generated_present = true;
+			presenter.enqueue_generated(slot, present->interval_usec, present->refresh_usec);
+		} else {
+			slot.semaphore = timed_swap_chain->present_semaphores[slot.image];
+			presenter.enqueue_real(slot);
+		}
+		return OK;
+	}
+
 	if (p_swap_chains.size() > 0) {
 		thread_local LocalVector<VkSwapchainKHR> swapchains;
 		thread_local LocalVector<uint32_t> image_indices;
@@ -3313,6 +3973,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		present_info.pResults = results.ptr();
 
 		device_queue.submit_mutex.lock();
+		const uint64_t call_usec = unlikely(present) ? OS::get_singleton()->get_ticks_usec() : 0;
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 		if (swappy_frame_pacer_enable) {
 			err = SwappyVk_queuePresent(device_queue.queue, &present_info);
@@ -3330,13 +3991,16 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
 			swap_chain->image_index = UINT_MAX;
-			FrameGenerationPresent *present = FrameGenerationPresent::current;
 			if (unlikely(present && present->surface == swap_chain->surface)) {
 				const bool accepted = results[i] == VK_SUCCESS || results[i] == VK_SUBOPTIMAL_KHR;
 				present->result = accepted && (err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR)
 						? FrameGenerationPresent::ACCEPTED
 						: FrameGenerationPresent::SUBMITTED;
+				present->call_usec = call_usec;
 				present->recreate = results[i] == VK_ERROR_OUT_OF_DATE_KHR || err == VK_ERROR_OUT_OF_DATE_KHR;
+				if (present->result != FrameGenerationPresent::ACCEPTED) {
+					present->result = FrameGenerationPresent::UNAVAILABLE;
+				}
 			}
 			if (results[i] == VK_ERROR_OUT_OF_DATE_KHR) {
 				context_driver->surface_set_needs_resize(swap_chain->surface, true);
@@ -3622,6 +4286,17 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 }
 
 void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
+	if (unlikely(frame_presenter && &frame_presenter->swap_chain == swap_chain)) {
+		_stop_frame_presenter();
+	}
+	if (unlikely(swap_chain->timed_present_queue)) {
+		Queue &queue = *swap_chain->timed_present_queue;
+		MutexLock lock(queue.submit_mutex);
+		vkQueueWaitIdle(queue.queue);
+		swap_chain->timed_present_queue = nullptr;
+	}
+	swap_chain->recycled_image = UINT32_MAX;
+
 	// Destroy views and framebuffers associated to the swapchain's images.
 	for (FramebufferID framebuffer : swap_chain->framebuffers) {
 		framebuffer_free(framebuffer);
@@ -3675,6 +4350,38 @@ RenderingDeviceDriver::SwapChainID RenderingDeviceDriverVulkan::swap_chain_creat
 	SwapChain *swap_chain = memnew(SwapChain);
 	swap_chain->surface = p_surface;
 	return SwapChainID(swap_chain);
+}
+
+VkPresentStageFlagsEXT RenderingDeviceDriverVulkan::_swap_chain_get_timing_stage(SwapChain *p_swap_chain) {
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+	if (swappy_frame_pacer_enable) {
+		return 0;
+	}
+#endif
+	if (!device_functions.GetPastPresentationTimingEXT || !device_functions.GetSwapchainTimeDomainPropertiesEXT ||
+			!device_functions.SetSwapchainPresentTimingQueueSizeEXT) {
+		return 0;
+	}
+
+	VkPresentTimingSurfaceCapabilitiesEXT timing = {};
+	timing.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT;
+	VkSurfaceCapabilitiesPresentId2KHR present_id = {};
+	present_id.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR;
+	present_id.pNext = &timing;
+	VkSurfaceCapabilities2KHR capabilities = {};
+	capabilities.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+	capabilities.pNext = &present_id;
+	VkPhysicalDeviceSurfaceInfo2KHR info = {};
+	info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+	info.surface = ((RenderingContextDriverVulkan::Surface *)p_swap_chain->surface)->vk_surface;
+	const VkResult result = context_driver->functions_get().GetPhysicalDeviceSurfaceCapabilities2KHR(physical_device, &info, &capabilities);
+	if (result != VK_SUCCESS || !present_id.presentId2Supported || !timing.presentTimingSupported) {
+		return 0;
+	}
+	if (timing.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT) {
+		return VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+	}
+	return timing.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
 }
 
 Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue, SwapChainID p_swap_chain, uint32_t p_desired_framebuffer_count) {
@@ -3778,12 +4485,17 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		present_mode = VkPresentModeKHR::VK_PRESENT_MODE_FIFO_KHR;
 	}
 
-	// Clamp the desired image count to the surface's capabilities.
-	uint32_t desired_swapchain_images = MAX(p_desired_framebuffer_count, surface_capabilities.minImageCount);
-	if (surface_capabilities.maxImageCount > 0) {
-		// Only clamp to the max image count if it's defined. A max image count of 0 means there's no upper limit to the amount of images.
-		desired_swapchain_images = MIN(desired_swapchain_images, surface_capabilities.maxImageCount);
-	}
+	FrameGenerationPresent *present = FrameGenerationPresent::current;
+	swap_chain->frame_generation_configured = present && present->surface == swap_chain->surface && !present->separate_queue;
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+	swap_chain->frame_generation_configured &= !swappy_frame_pacer_enable;
+#endif
+	// A timed pair can hold two acquired images while the presentation engine
+	// still owns images from preceding requests.
+	const uint32_t max_image_count = surface_capabilities.maxImageCount ? surface_capabilities.maxImageCount : UINT32_MAX;
+	const uint32_t ordinary_image_count = CLAMP(p_desired_framebuffer_count, surface_capabilities.minImageCount, max_image_count);
+	const uint32_t extra_image_count = swap_chain->frame_generation_configured ? MIN(2u, max_image_count - ordinary_image_count) : 0;
+	const uint32_t desired_swapchain_images = ordinary_image_count + extra_image_count;
 
 	// Refer to the comment in command_queue_present() for more details.
 	VkSurfaceTransformFlagBitsKHR surface_transform_bits = surface_capabilities.currentTransform;
@@ -3851,9 +4563,24 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	swap_create_info.compositeAlpha = composite_alpha;
 	swap_create_info.presentMode = present_mode;
 	swap_create_info.clipped = true;
+	swap_chain->timing_stage = swap_chain->frame_generation_configured && present_mode == VK_PRESENT_MODE_FIFO_KHR ? _swap_chain_get_timing_stage(swap_chain) : 0;
+	swap_chain->pending_timing_queries = 0;
+	if (swap_chain->timing_stage) {
+		swap_create_info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+	}
 	err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
+	if (err != VK_SUCCESS && swap_chain->timing_stage) {
+		swap_chain->timing_stage = 0;
+		swap_create_info.flags &= ~(VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT);
+		err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
+	}
+	if (err != VK_SUCCESS && swap_create_info.minImageCount > ordinary_image_count) {
+		swap_create_info.minImageCount = ordinary_image_count;
+		err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
+	}
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan swapchain (VkResult error %d).", err));
 	swap_chain->present_mode = present_mode;
+	swap_chain->present_id = 0;
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	if (swappy_frame_pacer_enable) {
@@ -3889,6 +4616,9 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	err = device_functions.GetSwapchainImagesKHR(vk_device, swap_chain->vk_swapchain, &image_count, nullptr);
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan swapchain images (VkResult error %d).", err));
 
+	if (swap_chain->frame_generation_configured) {
+		print_verbose(vformat("Vulkan: frame generation swapchain has %d images (requested %d).", image_count, swap_create_info.minImageCount));
+	}
 	swap_chain->images.resize(image_count);
 	err = device_functions.GetSwapchainImagesKHR(vk_device, swap_chain->vk_swapchain, &image_count, swap_chain->images.ptr());
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan swapchain images (VkResult error %d).", err));
@@ -4001,24 +4731,119 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 
 	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+	FrameGenerationPresent *present = FrameGenerationPresent::current;
+	const bool tracked = present && present->surface == swap_chain->surface;
+	const bool generated = tracked && present->generated;
+	FramePresenter *presenter = frame_presenter && &frame_presenter->swap_chain == swap_chain ? frame_presenter : nullptr;
+	if (unlikely(presenter)) {
+		bool invalidated;
+		{
+			MutexLock lock(presenter->mutex);
+			invalidated = presenter->invalidated;
+		}
+		if (invalidated || context_driver->surface_get_needs_resize(swap_chain->surface)) {
+			_stop_frame_presenter();
+			presenter = nullptr;
+		}
+	}
 	if ((swap_chain->vk_swapchain == VK_NULL_HANDLE) || context_driver->surface_get_needs_resize(swap_chain->surface)) {
 		// The surface does not have a valid swap chain or it indicates it requires a resize.
 		r_resize_required = true;
 		return FramebufferID();
 	}
 
-	FrameGenerationPresent *present = FrameGenerationPresent::current;
-	const bool generated = present && present->generated && present->surface == swap_chain->surface;
+	bool configured_for_generation = tracked && !present->separate_queue;
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+	configured_for_generation &= !swappy_frame_pacer_enable;
+#endif
+	if (!generated && swap_chain->frame_generation_configured != configured_for_generation && (configured_for_generation || !presenter)) {
+		r_resize_required = true;
+		return FramebufferID();
+	}
+
+	if (tracked) {
+		switch (swap_chain->present_mode) {
+			case VK_PRESENT_MODE_FIFO_KHR:
+				present->present_mode = DisplayServerEnums::VSYNC_ENABLED;
+				break;
+			case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+				present->present_mode = DisplayServerEnums::VSYNC_ADAPTIVE;
+				break;
+			case VK_PRESENT_MODE_MAILBOX_KHR:
+				present->present_mode = DisplayServerEnums::VSYNC_MAILBOX;
+				break;
+			case VK_PRESENT_MODE_IMMEDIATE_KHR:
+				present->present_mode = DisplayServerEnums::VSYNC_DISABLED;
+				break;
+			default:
+				present->drop_reason = "unsupported_present_mode";
+				break;
+		}
+	}
+
 	if (unlikely(generated)) {
-		if (swap_chain->present_mode != VK_PRESENT_MODE_FIFO_KHR ||
-				context_driver->surface_get_vsync_mode(swap_chain->surface) != DisplayServerEnums::VSYNC_ENABLED) {
+		if (present->present_mode < 0) {
 			return FramebufferID();
 		}
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 		if (swappy_frame_pacer_enable) {
+			present->drop_reason = "external_frame_pacer";
 			return FramebufferID();
 		}
 #endif
+		if (!presenter) {
+#ifdef THREADS_ENABLED
+			DEV_ASSERT(!frame_presenter);
+			Queue &queue = queue_families[command_queue->queue_family][command_queue->queue_index];
+			presenter = memnew(FramePresenter(*this, *swap_chain, queue, *FrameGeneration::get_singleton()));
+			if (presenter->thread.start(FramePresenter::run, presenter) == Thread::UNASSIGNED_ID) {
+				memdelete(presenter);
+				present->drop_reason = "presentation_thread_unavailable";
+				return FramebufferID();
+			}
+			if (presenter->use_present_wait && presenter->feedback_thread.start(FramePresenter::run_present_wait, presenter) == Thread::UNASSIGNED_ID) {
+				presenter->use_present_wait = false;
+			}
+			frame_presenter = presenter;
+			swap_chain->timed_present_queue = &queue;
+			FrameGenerationPresent::presenter = this;
+			FrameGenerationPresent::stop_presenter = [](void *p_driver) {
+				static_cast<RenderingDeviceDriverVulkan *>(p_driver)->_stop_frame_presenter();
+			};
+#else
+			present->drop_reason = "presentation_thread_unavailable";
+			return FramebufferID();
+#endif
+		}
+	}
+
+	auto use_recycled_image = [&]() {
+		DEV_ASSERT(swap_chain->recycled_image != UINT32_MAX);
+		swap_chain->image_index = swap_chain->recycled_image;
+		swap_chain->recycled_image = UINT32_MAX;
+		const FramebufferID id = swap_chain->framebuffers[swap_chain->image_index];
+		Framebuffer *framebuffer = (Framebuffer *)id.id;
+		framebuffer->swap_chain_acquired = true;
+		framebuffer->swap_chain_reused = true;
+		return id;
+	};
+
+	if (unlikely(presenter)) {
+		MutexLock lock(presenter->mutex);
+		if (tracked) {
+			presenter->wait_for_older_pair(lock, present->frame_id, generated);
+		}
+		presenter->before_acquire(tracked ? present->frame_id : 0, generated);
+		if (presenter->invalidated) {
+			context_driver->surface_set_needs_resize(swap_chain->surface, true);
+			r_resize_required = true;
+			return FramebufferID();
+		}
+		if (swap_chain->recycled_image != UINT32_MAX) {
+			return use_recycled_image();
+		}
+	} else if (unlikely(!generated && swap_chain->recycled_image != UINT32_MAX)) {
+		return use_recycled_image();
 	}
 
 	VkResult err;
@@ -4047,7 +4872,27 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 	swap_chain->command_queues_acquired.push_back(command_queue);
 	swap_chain->command_queues_acquired_semaphores.push_back(semaphore_index);
 
-	err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, generated ? 0 : UINT64_MAX, semaphore, VK_NULL_HANDLE, &swap_chain->image_index);
+	if (unlikely(presenter)) {
+		// Serialize host access to the swapchain with the worker. While a generated
+		// image is pending, acquisition must never wait for the worker to present it.
+		MutexLock lock(presenter->mutex);
+		const bool pending_generated = bool(presenter->generated);
+		if (swap_chain->recycled_image != UINT32_MAX) {
+			_release_image_semaphore(command_queue, semaphore_index, true);
+			command_queue->free_image_semaphores.push_back(semaphore_index);
+			return use_recycled_image();
+		}
+		err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, generated || pending_generated ? 0 : UINT64_MAX, semaphore, VK_NULL_HANDLE, &swap_chain->image_index);
+		if (pending_generated && (err == VK_NOT_READY || err == VK_TIMEOUT)) {
+			DEV_ASSERT(!generated);
+			presenter->drop_generated("real_image_unavailable");
+			_release_image_semaphore(command_queue, semaphore_index, true);
+			command_queue->free_image_semaphores.push_back(semaphore_index);
+			return use_recycled_image();
+		}
+	} else {
+		err = device_functions.AcquireNextImageKHR(vk_device, swap_chain->vk_swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, &swap_chain->image_index);
+	}
 	if (err == VK_ERROR_OUT_OF_DATE_KHR) {
 		// Out of date leaves the semaphore in a signaled state that will never finish, so it's necessary to recreate it.
 		bool semaphore_recreated = _recreate_image_semaphore(command_queue, semaphore_index, true);
@@ -4057,7 +4902,7 @@ RDD::FramebufferID RenderingDeviceDriverVulkan::swap_chain_acquire_framebuffer(C
 		r_resize_required = true;
 		return FramebufferID();
 	} else if (err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR) {
-		if (generated) {
+		if (presenter) {
 			// No image was acquired and the semaphore has not been signaled.
 			_release_image_semaphore(command_queue, semaphore_index, true);
 			command_queue->free_image_semaphores.push_back(semaphore_index);
@@ -5605,8 +6450,10 @@ void RenderingDeviceDriverVulkan::command_begin_render_pass(CommandBufferID p_cm
 		image_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		image_barrier.image = framebuffer->swap_chain_image;
 		image_barrier.subresourceRange = framebuffer->swap_chain_image_subresource_range;
-		vkCmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &image_barrier);
+		const VkPipelineStageFlags source_stage = framebuffer->swap_chain_reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		vkCmdPipelineBarrier(command_buffer->vk_command_buffer, source_stage, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &image_barrier);
 		framebuffer->swap_chain_acquired = false;
+		framebuffer->swap_chain_reused = false;
 	}
 
 	VkRenderPassBeginInfo render_pass_begin = {};

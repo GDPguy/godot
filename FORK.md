@@ -28,3 +28,6 @@ and publishes them with `extension_api.json` and `SHA256SUMS`. GDExtensions must
 |---|---|
 | Build workflow, this file, upstream `runner.yml` removed | Our CI; upstream's full CI matrix should not run on this fork. |
 | Billboard stability on double builds (backport of unmerged upstream godotengine/godot#116474) | Billboards jitter far from the origin in double builds (upstream #111521). |
+| Wayland: wake the events thread explicitly on shutdown | Exit could hang forever when the main thread read the shutdown roundtrip reply itself (upstream #123059). Candidate for upstream. |
+| Vulkan frame generation hooks for Forward+ | Experimental `FrameGeneration` singleton and versioned `FrameGenerationBackend` interface: captures the resolved scene before canvas composition and presents one intermediate image per real frame. Off by default; no backend ships with the engine. |
+| Timed Vulkan presenter for frame generation | Paces intermediate and real presents from real-frame cadence and GPU readiness; `RenderingDevice::present_intermediate()` so the extra present does not consume a frame slot. Only active while frame generation is enabled. |

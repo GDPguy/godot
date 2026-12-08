@@ -3113,6 +3113,8 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 		uint64_t real_target_usec = 0;
 		uint64_t submitted_usec = 0;
 		bool fifo_next_refresh = false;
+		// Generated after the real frame of the same id, which was presented without waiting.
+		bool after_real = false;
 		Fence *fence = nullptr;
 		VkSemaphore semaphore = VK_NULL_HANDLE;
 
@@ -3247,18 +3249,13 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 		return generated_latch + fifo_refresh_usec / 8;
 	}
 
-	void enqueue_generated(Slot p_slot, uint64_t p_interval_usec, uint64_t p_refresh_usec) {
+	void enqueue_generated(Slot p_slot, uint64_t p_interval_usec, uint64_t p_refresh_usec, bool p_after_real) {
 		DEV_ASSERT(!generated);
 		const uint64_t half_interval = p_interval_usec / 2;
 		// Leave room for an initial GPU submission before the first fence sample. When GPU-bound the
 		// submission waits behind the previous frame's work, so the learned lag can exceed an interval.
 		const uint64_t predicted_lag = gpu_lag_known ? MIN(gpu_ready_lag_usec, p_interval_usec * 2) : half_interval;
 		p_slot.submitted_usec = OS::get_singleton()->get_ticks_usec();
-		p_slot.target_usec = p_slot.submitted_usec + predicted_lag;
-		p_slot.real_target_usec = p_slot.target_usec + half_interval;
-		// Allow GPU jitter while leaving room before the scheduled real present.
-		const uint64_t spacing = p_refresh_usec ? MIN(half_interval, p_refresh_usec) : half_interval;
-		p_slot.deadline_usec = p_slot.real_target_usec - spacing / 2;
 		if (p_refresh_usec != fifo_refresh_usec) {
 			fifo_refresh_usec = p_refresh_usec;
 			fifo_phase_usec = 0;
@@ -3266,6 +3263,21 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 		}
 		p_slot.fifo_next_refresh = swap_chain.present_mode == VK_PRESENT_MODE_FIFO_KHR && p_refresh_usec &&
 				half_interval >= p_refresh_usec * 96 / 100 && half_interval <= p_refresh_usec * 104 / 100;
+		// Allow GPU jitter while leaving room before the neighbouring real present.
+		const uint64_t spacing = p_refresh_usec ? MIN(half_interval, p_refresh_usec) : half_interval;
+		p_slot.after_real = p_after_real;
+		if (p_after_real) {
+			// The real frame was presented when its work was submitted, just before this image. Show
+			// the intermediate half an interval after it is ready. When FIFO already holds each image
+			// for half an interval, present as soon as the image is ready and let FIFO pace it.
+			const uint64_t paced_target = p_slot.submitted_usec + predicted_lag + half_interval;
+			p_slot.target_usec = p_slot.fifo_next_refresh ? p_slot.submitted_usec : paced_target;
+			p_slot.deadline_usec = paced_target + spacing / 2;
+		} else {
+			p_slot.target_usec = p_slot.submitted_usec + predicted_lag;
+			p_slot.real_target_usec = p_slot.target_usec + half_interval;
+			p_slot.deadline_usec = p_slot.real_target_usec - spacing / 2;
+		}
 		generated = p_slot;
 		update_depth();
 		wake.notify_one();
@@ -3449,7 +3461,7 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 			invalidated = true;
 			pair_frame_id = 0;
 		} else {
-			if (p_generated) {
+			if (p_generated && !r_slot.after_real) {
 				pair_frame_id = r_slot.frame_id;
 				pair_real_target_usec = r_slot.fifo_next_refresh ? next_fifo_real_call(now) : r_slot.real_target_usec;
 				if (real && real.frame_id == pair_frame_id) {
@@ -3501,7 +3513,7 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 		while (!stopping && !invalidated) {
 			const uint64_t now = OS::get_singleton()->get_ticks_usec();
 			uint64_t until = 0;
-			if (generated && generated.frame_id != p_frame_id) {
+			if (generated && generated.frame_id != p_frame_id && !generated.after_real) {
 				until = generated.deadline_usec;
 			} else if (!p_generated && real && real.frame_id != p_frame_id && pair_frame_id == real.frame_id) {
 				until = real.target_usec;
@@ -3514,10 +3526,21 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 #endif
 	}
 
-	void before_acquire(uint64_t p_frame_id, bool p_generated = false) {
-		if (generated && generated.frame_id != p_frame_id) {
+	// A newer real frame never waits for an older intermediate. An intermediate that follows its real
+	// frame and is ready is shown early rather than discarded, since it still precedes the newer frame.
+	void resolve_older_generated(uint64_t p_frame_id) {
+		if (!generated || generated.frame_id == p_frame_id) {
+			return;
+		}
+		if (generated.after_real && !generated.fence) {
+			issue(generated, true);
+		} else {
 			drop_generated("real_frame_priority");
 		}
+	}
+
+	void before_acquire(uint64_t p_frame_id, bool p_generated = false) {
+		resolve_older_generated(p_frame_id);
 		if (real && !(p_generated && pair_frame_id == real.frame_id && real.frame_id != p_frame_id)) {
 			// Advance the older real slot before acquiring another image for the new frame.
 			issue(real, false);
@@ -3532,7 +3555,7 @@ struct RenderingDeviceDriverVulkan::FramePresenter {
 		} else if (pair_frame_id && pair_frame_id == p_slot.frame_id) {
 			p_slot.target_usec = pair_real_target_usec;
 		} else {
-			drop_generated("real_frame_priority");
+			resolve_older_generated(p_slot.frame_id);
 			issue(p_slot, false);
 			pair_frame_id = 0;
 			return;
@@ -3939,7 +3962,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		if (timed_generated) {
 			slot.fence = fence;
 			fence->generated_present = true;
-			presenter.enqueue_generated(slot, present->interval_usec, present->refresh_usec);
+			presenter.enqueue_generated(slot, present->interval_usec, present->refresh_usec, present->after_real);
 		} else {
 			slot.semaphore = timed_swap_chain->present_semaphores[slot.image];
 			presenter.enqueue_real(slot);

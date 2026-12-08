@@ -53,6 +53,9 @@ struct FrameGenerationPresent {
 	FrameGenerationPresent *previous;
 	uint64_t surface;
 	bool generated;
+	// The intermediate follows the real frame it was generated from (extrapolation) instead of
+	// preceding it; the real frame is then presented without delay.
+	bool after_real = false;
 	bool recreate = false;
 	bool separate_queue = false;
 	Result result = UNAVAILABLE;

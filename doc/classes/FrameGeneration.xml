@@ -5,7 +5,7 @@
 	</brief_description>
 	<description>
 		Frame generation can present one intermediate image between consecutive real frames on Vulkan Forward+. It supports FIFO, FIFO relaxed, immediate, and mailbox presentation on a combined graphics and present queue. The target is a mono 3D viewport attached to the main window with a single screen blit. Frame generation leaves VSync and the frame-rate limit under application control.
-		Presentation targets are estimated from recent real-frame cadence. A real present can be deferred to make room for its intermediate frame. The engine drops intermediate frames when they miss their deadlines or compete with real frames for swapchain images. FIFO modes are limited by the available refreshes, and mailbox can replace an accepted request before it is displayed.
+		Presentation targets are estimated from recent real-frame cadence. With [constant PLACEMENT_BEFORE_REAL], a real present can be deferred to make room for its intermediate frame. With [constant PLACEMENT_AFTER_REAL], the real frame is presented without delay and the intermediate follows it. The engine drops intermediate frames when they miss their deadlines or compete with real frames for swapchain images. FIFO modes are limited by the available refreshes, and mailbox can replace an accepted request before it is displayed.
 		Configuration changes apply at the start of a real render frame. They can also be requested from backend callbacks. Generated presents leave the simulation, camera jitter, and temporal scene history on the real-frame timeline.
 	</description>
 	<tutorials>
@@ -48,6 +48,13 @@
 				Selects the source of intermediate images.
 			</description>
 		</method>
+		<method name="set_placement">
+			<return type="void" />
+			<param index="0" name="placement" type="int" enum="FrameGeneration.Placement" />
+			<description>
+				Selects where the intermediate image is shown relative to the real frame the backend receives. The default is [constant PLACEMENT_BEFORE_REAL]. [constant PLACEMENT_AFTER_REAL] applies only to [constant MODE_BACKEND].
+			</description>
+		</method>
 		<method name="set_target_viewport">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />
@@ -65,6 +72,12 @@
 		</constant>
 		<constant name="MODE_BACKEND" value="1" enum="Mode">
 			Pass the scene inputs to the registered backend. The engine draws the current canvas over accepted backend output. Canvas SDF and 2D MSAA are currently unsupported in this mode. Viewports using a canvas background are unsupported in both modes.
+		</constant>
+		<constant name="PLACEMENT_BEFORE_REAL" value="0" enum="Placement">
+			Show the intermediate between the previous and the current real frame. The backend receives an [code]alpha[/code] of [code]0.5[/code], and the current real frame is presented about half an interval later.
+		</constant>
+		<constant name="PLACEMENT_AFTER_REAL" value="1" enum="Placement">
+			Present the current real frame immediately and show the intermediate about half an interval after it. The backend receives an [code]alpha[/code] of [code]1.5[/code] and must predict the image from the current and earlier frames.
 		</constant>
 	</constants>
 </class>

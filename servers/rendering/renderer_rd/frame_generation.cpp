@@ -59,9 +59,12 @@ void FrameGeneration::_bind_methods() {
 	BIND_CONSTANT(API_VERSION);
 	BIND_ENUM_CONSTANT(MODE_DUPLICATE);
 	BIND_ENUM_CONSTANT(MODE_BACKEND);
+	BIND_ENUM_CONSTANT(PLACEMENT_BEFORE_REAL);
+	BIND_ENUM_CONSTANT(PLACEMENT_AFTER_REAL);
 	ClassDB::bind_method(D_METHOD("set_enabled", "enabled"), &FrameGeneration::set_enabled);
 	ClassDB::bind_method(D_METHOD("set_target_viewport", "viewport"), &FrameGeneration::set_target_viewport);
 	ClassDB::bind_method(D_METHOD("set_mode", "mode"), &FrameGeneration::set_mode);
+	ClassDB::bind_method(D_METHOD("set_placement", "placement"), &FrameGeneration::set_placement);
 	ClassDB::bind_method(D_METHOD("set_backend", "backend", "api_version"), &FrameGeneration::set_backend);
 	ClassDB::bind_method(D_METHOD("reset_history"), &FrameGeneration::reset_history);
 	ClassDB::bind_method(D_METHOD("get_stats"), &FrameGeneration::get_stats);
@@ -101,6 +104,15 @@ void FrameGeneration::set_mode(Mode p_mode) {
 	}
 }
 
+void FrameGeneration::set_placement(Placement p_placement) {
+	ERR_FAIL_COND(p_placement != PLACEMENT_BEFORE_REAL && p_placement != PLACEMENT_AFTER_REAL);
+	MutexLock lock(mutex);
+	if (!stopped && requested.placement != p_placement) {
+		requested.placement = p_placement;
+		configuration_dirty.store(true, std::memory_order_relaxed);
+	}
+}
+
 Error FrameGeneration::set_backend(const Ref<FrameGenerationBackend> &p_backend, int p_api_version) {
 	ERR_FAIL_COND_V(p_api_version != API_VERSION, ERR_INVALID_PARAMETER);
 	Ref<FrameGenerationBackend> previous;
@@ -133,10 +145,11 @@ void FrameGeneration::PresentIntervals::add(uint64_t p_usec, uint64_t p_frame_id
 	if (previous_usec) {
 		Transition transition = ANY;
 		if (previous_frame_id && p_frame_id && previous_generated != p_generated) {
-			if (p_generated && p_frame_id == previous_frame_id + 1) {
-				transition = REAL_TO_GENERATED;
-			} else if (!p_generated && p_frame_id == previous_frame_id) {
-				transition = GENERATED_TO_REAL;
+			// An intermediate shares the ID of the real frame it precedes or, when placed after the
+			// real frame, of the one it follows. Either way adjacent slots differ by at most one.
+			const bool adjacent = p_frame_id == previous_frame_id || p_frame_id == previous_frame_id + 1;
+			if (adjacent) {
+				transition = p_generated ? REAL_TO_GENERATED : GENERATED_TO_REAL;
 			}
 		}
 		values[next] = p_usec - previous_usec;
@@ -425,6 +438,9 @@ void FrameGeneration::begin_frame(uint64_t p_real_frame_id, bool p_present) {
 	rendered = false;
 	history_ready = false;
 	real_blit = false;
+	real_early = false;
+	generated_after_real = false;
+	early_real = RealPresent();
 	can_capture = false;
 	selected_target = RID();
 	selected_camera = RID();
@@ -613,7 +629,7 @@ void FrameGeneration::capture(RID p_target, RID p_depth, RID p_motion, const Siz
 
 	Dictionary result;
 	const RID output = textures->render_target_get_rd_texture(output_target);
-	if (!GDVIRTUAL_CALL_PTR(active.backend.ptr(), _generate_frame, inputs, output, 0.5, result)) {
+	if (!GDVIRTUAL_CALL_PTR(active.backend.ptr(), _generate_frame, inputs, output, places_after_real() ? 1.5 : 0.5, result)) {
 		stats.fallback_reason = SNAME("backend_callback_unavailable");
 		return;
 	}
@@ -699,6 +715,7 @@ RID FrameGeneration::take_candidate(DisplayServerEnums::WindowID p_window, RID p
 
 void FrameGeneration::configure_present(FrameGenerationPresent &r_present) {
 	r_present.frame_id = real_frame_id;
+	r_present.after_real = places_after_real();
 	if (r_present.generated) {
 		r_present.interval_usec = interval_usec;
 		r_present.refresh_usec = refresh_usec;
@@ -745,14 +762,42 @@ void FrameGeneration::mark_real_blit(bool p_drawn, const FrameGenerationPresent 
 }
 
 void FrameGeneration::finish_frame(const FrameGenerationPresent *p_present) {
+	if (p_present) {
+		_finish_frame(true, p_present->result, p_present->target_usec, p_present->call_usec, p_present->recreate);
+	} else {
+		_finish_frame(false, FrameGenerationPresent::UNAVAILABLE, 0, 0, false);
+	}
+}
+
+void FrameGeneration::real_presented_early(const FrameGenerationPresent &p_present) {
+	real_early = true;
+	early_real.result = p_present.result;
+	early_real.target_usec = p_present.target_usec;
+	early_real.call_usec = p_present.call_usec;
+	early_real.recreate = p_present.recreate;
+}
+
+void FrameGeneration::drop_generated_after_real(const char *p_reason) {
+	generated_after_real = false;
+	record_present(true, real_frame_id, 0, 0, false, p_reason);
+	stats.fallback_reason = StringName(p_reason);
+}
+
+void FrameGeneration::finish_frame_after_real() {
+	real_early = false;
+	generated_after_real = false;
+	_finish_frame(true, early_real.result, early_real.target_usec, early_real.call_usec, early_real.recreate);
+}
+
+void FrameGeneration::_finish_frame(bool p_presented, FrameGenerationPresent::Result p_result, uint64_t p_target_usec, uint64_t p_call_usec, bool p_recreate) {
 	if (!active.enabled) {
 		return;
 	}
-	const bool accepted_or_queued = p_present && p_present->result != FrameGenerationPresent::UNAVAILABLE;
-	if (p_present && p_present->call_usec) {
-		record_present(false, real_frame_id, p_present->target_usec, p_present->call_usec, p_present->result == FrameGenerationPresent::ACCEPTED);
+	const bool accepted_or_queued = p_presented && p_result != FrameGenerationPresent::UNAVAILABLE;
+	if (p_presented && p_call_usec) {
+		record_present(false, real_frame_id, p_target_usec, p_call_usec, p_result == FrameGenerationPresent::ACCEPTED);
 	}
-	if (accepted_or_queued && history_ready && !p_present->recreate) {
+	if (accepted_or_queued && history_ready && !p_recreate) {
 		have_history = true;
 		last_real_id = real_frame_id;
 		if (active.mode == MODE_DUPLICATE) {

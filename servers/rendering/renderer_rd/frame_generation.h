@@ -39,12 +39,12 @@
 #include "core/templates/safe_refcount.h"
 #include "core/variant/dictionary.h"
 #include "servers/display/display_server_enums.h"
+#include "servers/rendering/renderer_rd/frame_generation_wsi.h"
 #include "servers/rendering/rendering_server_enums.h"
 
 #include <atomic>
 
 class Array;
-struct FrameGenerationPresent;
 
 class FrameGenerationBackend : public RefCounted {
 	GDCLASS(FrameGenerationBackend, RefCounted);
@@ -75,6 +75,11 @@ public:
 		MODE_BACKEND,
 	};
 
+	enum Placement {
+		PLACEMENT_BEFORE_REAL,
+		PLACEMENT_AFTER_REAL,
+	};
+
 	static constexpr int API_VERSION = 1;
 
 private:
@@ -84,6 +89,7 @@ private:
 		bool enabled = false;
 		RID viewport;
 		Mode mode = MODE_DUPLICATE;
+		Placement placement = PLACEMENT_BEFORE_REAL;
 		Ref<FrameGenerationBackend> backend;
 	};
 
@@ -175,6 +181,16 @@ private:
 	bool have_history = false;
 	bool separate_present_queue = false;
 	bool candidate = false;
+	// After-real placement: the real frame was presented early in this frame, and the intermediate
+	// drawn after it is presented by the frame's own swap.
+	bool real_early = false;
+	bool generated_after_real = false;
+	struct RealPresent {
+		FrameGenerationPresent::Result result = FrameGenerationPresent::UNAVAILABLE;
+		uint64_t target_usec = 0;
+		uint64_t call_usec = 0;
+		bool recreate = false;
+	} early_real;
 
 	RID output_target;
 	RID duplicate_history;
@@ -192,6 +208,7 @@ private:
 	void _publish();
 	void _ensure_target(RID &r_target);
 	void _shutdown_on_render_thread();
+	void _finish_frame(bool p_presented, FrameGenerationPresent::Result p_result, uint64_t p_target_usec, uint64_t p_call_usec, bool p_recreate);
 
 protected:
 	static void _bind_methods();
@@ -204,6 +221,7 @@ public:
 	void set_enabled(bool p_enabled);
 	void set_target_viewport(RID p_viewport);
 	void set_mode(Mode p_mode);
+	void set_placement(Placement p_placement);
 	Error set_backend(const Ref<FrameGenerationBackend> &p_backend, int p_api_version);
 	void reset_history();
 	Dictionary get_stats() const;
@@ -228,6 +246,14 @@ public:
 	void mark_real_blit(bool p_drawn, const FrameGenerationPresent &p_present);
 	bool should_track_real_present() const { return active.enabled && real_blit; }
 	void finish_frame(const FrameGenerationPresent *p_present = nullptr);
+	// Only a backend can produce an image after the newest real frame; duplicates always precede it.
+	bool places_after_real() const { return active.enabled && active.mode == MODE_BACKEND && active.placement == PLACEMENT_AFTER_REAL; }
+	void real_presented_early(const FrameGenerationPresent &p_present);
+	bool presented_real_early() const { return real_early; }
+	void set_generated_after_real(bool p_pending) { generated_after_real = p_pending; }
+	bool has_generated_after_real() const { return generated_after_real; }
+	void drop_generated_after_real(const char *p_reason);
+	void finish_frame_after_real();
 
 	void record_present(bool p_generated, uint64_t p_frame_id, uint64_t p_target_usec, uint64_t p_call_usec, bool p_accepted, const char *p_drop_reason = nullptr);
 	void record_generated_submission();
@@ -239,3 +265,4 @@ public:
 };
 
 VARIANT_ENUM_CAST(FrameGeneration::Mode);
+VARIANT_ENUM_CAST(FrameGeneration::Placement);

@@ -43,6 +43,10 @@
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
 	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
+	if (frame_generation && p_amount > 0 && p_screen == DisplayServerEnums::MAIN_WINDOW_ID && frame_generation->places_after_real()) {
+		_blit_real_then_generated(frame_generation, p_screen, p_render_targets, p_amount);
+		return;
+	}
 	if (frame_generation && p_amount > 0 && p_screen == DisplayServerEnums::MAIN_WINDOW_ID) {
 		const RID target = frame_generation->take_candidate(p_screen, p_render_targets[0].render_target, p_amount);
 		if (target.is_valid()) {
@@ -64,6 +68,45 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		}
 	}
 	_blit_render_targets_to_screen(p_screen, p_render_targets, p_amount);
+}
+
+void RendererCompositorRD::_blit_real_then_generated(FrameGeneration *p_frame_generation, DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
+	// The intermediate is generated from this real frame and shown after it, so the real frame is
+	// presented first without waiting. The intermediate is presented by the frame's own swap.
+	const RID target = p_frame_generation->take_candidate(p_screen, p_render_targets[0].render_target, p_amount);
+	if (p_amount != 1 || !p_frame_generation->tracks_real_blit(p_render_targets[0].render_target)) {
+		_blit_render_targets_to_screen(p_screen, p_render_targets, p_amount);
+		return;
+	}
+	const uint64_t surface = RD::get_singleton()->get_context_driver()->surface_get_from_window(p_screen);
+	bool real_presented = false;
+	{
+		FrameGenerationPresent present(surface, false);
+		p_frame_generation->configure_present(present);
+		const bool drawn = _blit_render_targets_to_screen(p_screen, p_render_targets, p_amount);
+		p_frame_generation->mark_real_blit(drawn, present);
+		if (drawn) {
+			RD::get_singleton()->present_intermediate();
+			p_frame_generation->real_presented_early(present);
+			real_presented = present.result != FrameGenerationPresent::UNAVAILABLE && !present.recreate;
+		}
+	}
+	if (target.is_null()) {
+		return;
+	}
+	if (!real_presented) {
+		p_frame_generation->drop_generated_after_real("real_frame_unavailable");
+		return;
+	}
+	FrameGenerationPresent present(surface, true);
+	p_frame_generation->configure_present(present);
+	RenderingServerTypes::BlitToScreen generated_blit = p_render_targets[0];
+	generated_blit.render_target = target;
+	if (_blit_render_targets_to_screen(p_screen, &generated_blit, 1)) {
+		p_frame_generation->set_generated_after_real(true);
+	} else {
+		p_frame_generation->generated_presented(present);
+	}
 }
 
 bool RendererCompositorRD::_blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
@@ -170,7 +213,20 @@ void RendererCompositorRD::begin_frame(double frame_step) {
 
 void RendererCompositorRD::end_frame(bool p_present) {
 	FrameGeneration *frame_generation = FrameGeneration::get_singleton();
-	if (frame_generation && p_present && frame_generation->should_track_real_present()) {
+	if (frame_generation && frame_generation->presented_real_early()) {
+		if (p_present && frame_generation->has_generated_after_real()) {
+			FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID), true);
+			frame_generation->configure_present(present);
+			RD::get_singleton()->swap_buffers(true);
+			frame_generation->generated_presented(present);
+		} else {
+			if (frame_generation->has_generated_after_real()) {
+				frame_generation->drop_generated_after_real("presentation_reset");
+			}
+			RD::get_singleton()->swap_buffers(p_present);
+		}
+		frame_generation->finish_frame_after_real();
+	} else if (frame_generation && p_present && frame_generation->should_track_real_present()) {
 		FrameGenerationPresent present(RD::get_singleton()->get_context_driver()->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID), false);
 		frame_generation->configure_present(present);
 		RD::get_singleton()->swap_buffers(true);

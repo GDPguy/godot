@@ -1,7 +1,7 @@
 name: GDP builds
 
 # Double-precision editors and export templates (Linux and Windows).
-# Engine patches are batched: pushing to gdp/** builds nothing. Tagging a release (e.g. 4.7.2-gdp.1)
+# Engine patches are batched: pushing to gdp/** builds nothing. Tagging a release (e.g. 4.8-gdp.1)
 # builds and publishes it; a manual run (workflow_dispatch) builds artifacts for testing a batch.
 "on":
   push:

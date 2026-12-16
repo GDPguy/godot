@@ -1236,6 +1236,15 @@ void vertex() {)";
 )";
 	}
 
+#ifdef REAL_T_IS_DOUBLE
+	if (billboard_mode != BILLBOARD_DISABLED) {
+		code += R"(
+	// Save the node position for later to improve stability on double precision builds.
+	vec3 node_pos_view = MODELVIEW_MATRIX[3].xyz;
+)";
+	}
+#endif
+
 	switch (billboard_mode) {
 		case BILLBOARD_DISABLED: {
 		} break;
@@ -1320,6 +1329,16 @@ void vertex() {)";
 		case BILLBOARD_MAX:
 			break; // Internal value, skip.
 	}
+
+#ifdef REAL_T_IS_DOUBLE
+	if (billboard_mode != BILLBOARD_DISABLED) {
+		// MODELVIEW_NORMAL_MATRIX only uses the rotation and scale, so it is unaffected.
+		code += R"(
+	// Reapply the node position.
+	MODELVIEW_MATRIX[3].xyz = node_pos_view;
+)";
+	}
+#endif
 
 	// Handle animation.
 	if (animation_enabled) {

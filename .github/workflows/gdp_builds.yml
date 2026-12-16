@@ -50,20 +50,21 @@ jobs:
             target: template_release
             flags: ""
             cache-name: gdp-linux-template-release
+          # Upstream's runner: prebuilt ANGLE (misc/scripts/install_angle.py) needs its newer MSVC STL.
           - name: Windows editor
-            os: windows-2022
+            os: windows-latest
             platform: windows
             target: editor
             flags: lto=none
             cache-name: gdp-windows-editor
           - name: Windows template (debug)
-            os: windows-2022
+            os: windows-latest
             platform: windows
             target: template_debug
             flags: ""
             cache-name: gdp-windows-template-debug
           - name: Windows template (release)
-            os: windows-2022
+            os: windows-latest
             platform: windows
             target: template_release
             flags: ""
